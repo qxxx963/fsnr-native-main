@@ -52,6 +52,22 @@ set(SDL2IMAGE_DEPS_SHARED OFF CACHE BOOL "" FORCE)
 set(SDL2IMAGE_SAMPLES OFF CACHE BOOL "" FORCE)
 set(SDL2IMAGE_INSTALL OFF CACHE BOOL "" FORCE)
 add_subdirectory(${TP}/SDL2_image sdl2_image EXCLUDE_FROM_ALL)
+# Older vendored libwebp builds its webp archive entirely from OBJECT targets.
+# Xcode can skip archiving an object-only target (no Libtool step / libwebp.a).
+# A real C translation unit forces the archive step, retaining all WebP objects.
+if(CMAKE_SYSTEM_NAME STREQUAL "iOS" AND CMAKE_GENERATOR STREQUAL "Xcode")
+  if(TARGET webp)
+    get_target_property(_webp_type webp TYPE)
+    if(_webp_type STREQUAL "STATIC_LIBRARY")
+      set(_webp_stub "${CMAKE_CURRENT_BINARY_DIR}/fsnr_webp_xcode_stub.c")
+      if(NOT EXISTS "${_webp_stub}")
+        file(WRITE "${_webp_stub}" "void fsnr_webp_xcode_archive_anchor(void) {}\n")
+      endif()
+      target_sources(webp PRIVATE "${_webp_stub}")
+      message(STATUS "iOS: enabled WebP Xcode static archive workaround")
+    endif()
+  endif()
+endif()
 if(VITA)   # libwebp forces PIC on its object libs; Vita executables can't take GOT relocations
   foreach(t webpdecode webpdspdecode webputilsdecode webpencode webpdsp webputils webp webpdemux sharpyuv)
     if(TARGET ${t})

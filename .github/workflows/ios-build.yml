@@ -1,7 +1,12 @@
-name: iOS build
+name: iOS build v5
 
 on:
   workflow_dispatch:
+    inputs:
+      clean_build:
+        description: 'Ignore caches for this run'
+        type: boolean
+        default: false
   push:
     branches: [ main ]
 
@@ -11,46 +16,143 @@ permissions:
 jobs:
   build-ios:
     runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      # Change the version to invalidate old caches manually.
+      CACHE_VERSION: v4-1
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install CMake
-        run: brew install cmake
-
-      - name: Show Apple toolchain
+      - name: Ensure CMake is available
         run: |
+          if ! command -v cmake >/dev/null 2>&1; then
+            brew install cmake
+          fi
+
+      - name: Identify Apple toolchain
+        id: toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
           cmake --version
+          fingerprint="$({
+            xcodebuild -version
+            xcode-select -p
+            xcrun --sdk iphoneos --show-sdk-path
+            xcrun --sdk iphoneos --show-sdk-build-version
+            xcrun --sdk iphoneos clang --version
+            command -v cmake
+            cmake --version
+            printf '%s\n' "$GITHUB_WORKSPACE" "$(uname -m)" "${ImageVersion:-unknown}"
+          } | shasum -a 256 | cut -c1-24)"
+          echo "id=$fingerprint" >> "$GITHUB_OUTPUT"
+          echo "Toolchain fingerprint: $fingerprint"
+
+      - name: Restore SDL dependency cache
+        id: deps
+        if: ${{ !inputs.clean_build }}
+        uses: actions/cache/restore@v4
+        with:
+          path: engine/third_party
+          key: fsnr-${{ env.CACHE_VERSION }}-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/fetch_deps.sh') }}
 
       - name: Fetch pinned SDL dependencies
         run: bash tools/fetch_deps.sh
 
+      - name: Save SDL dependencies before compilation
+        if: ${{ !inputs.clean_build && steps.deps.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: engine/third_party
+          key: ${{ steps.deps.outputs.cache-primary-key }}
+
+      - name: Restore CMake configuration cache
+        id: configure_cache
+        if: ${{ !inputs.clean_build }}
+        uses: actions/cache/restore@v4
+        with:
+          path: build-ios
+          key: fsnr-${{ env.CACHE_VERSION }}-configure-${{ steps.toolchain.outputs.id }}-${{ hashFiles('engine/CMakeLists.txt', 'engine/ios/Info.plist', 'tools/fetch_deps.sh', '.github/workflows/ios-build.yml') }}
+
       - name: Configure iOS device build
+        shell: bash
         run: |
-          cmake -S engine -B build-ios -G Xcode \
-            -DCMAKE_SYSTEM_NAME=iOS \
-            -DCMAKE_OSX_SYSROOT=iphoneos \
-            -DCMAKE_OSX_ARCHITECTURES=arm64 \
-            -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
-            -DCMAKE_MACOSX_BUNDLE=OFF \
-            -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED=NO \
-            -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_REQUIRED=NO
+          set -euo pipefail
+          # Reconfigure with cached feature tests rather than blindly using an old project.
+          configure() {
+            cmake -S engine -B build-ios -G Xcode \
+              -DCMAKE_SYSTEM_NAME=iOS \
+              -DCMAKE_OSX_SYSROOT=iphoneos \
+              -DCMAKE_OSX_ARCHITECTURES=arm64 \
+              -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
+              -DCMAKE_MACOSX_BUNDLE=OFF \
+              -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED=NO \
+              -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_REQUIRED=NO
+          }
+          if ! configure; then
+            if [[ '${{ steps.configure_cache.outputs.cache-hit }}' != 'true' ]]; then
+              exit 1
+            fi
+            echo 'Cached configuration failed; retrying from scratch.'
+            rm -rf build-ios
+            configure
+          fi
+
+      - name: Save CMake configuration before compilation
+        if: ${{ !inputs.clean_build && steps.configure_cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: build-ios
+          key: ${{ steps.configure_cache.outputs.cache-primary-key }}
+
+      - name: Restore Xcode incremental build cache
+        id: objects
+        if: ${{ !inputs.clean_build }}
+        uses: actions/cache/restore@v4
+        with:
+          path: build-ios/build
+          key: fsnr-${{ env.CACHE_VERSION }}-objects-${{ steps.toolchain.outputs.id }}-${{ hashFiles('engine/CMakeLists.txt', 'engine/ios/Info.plist', 'tools/fetch_deps.sh', '.github/workflows/ios-build.yml') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            fsnr-${{ env.CACHE_VERSION }}-objects-${{ steps.toolchain.outputs.id }}-${{ hashFiles('engine/CMakeLists.txt', 'engine/ios/Info.plist', 'tools/fetch_deps.sh', '.github/workflows/ios-build.yml') }}-
 
       - name: Build
-        run: cmake --build build-ios --config Release --parallel 3
+        id: compile
+        shell: bash
+        run: |
+          set -euo pipefail
+          JOBS="$(sysctl -n hw.logicalcpu)"
+          echo "v5: Building fsnr only, with $JOBS jobs (WebP archive workaround)"
+          # Remove any previously packaged bundle so an old app cannot be uploaded.
+          find build-ios -type d -name 'SmashPlayer.app' -prune -exec rm -rf {} +
+          cmake --build build-ios --config Release --target fsnr --parallel "$JOBS"
+
+      - name: Save Xcode incremental build cache
+        if: ${{ !cancelled() && !inputs.clean_build && (steps.compile.outcome == 'success' || steps.compile.outcome == 'failure') && steps.objects.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: build-ios/build
+          key: ${{ steps.objects.outputs.cache-primary-key }}
 
       - name: Package unsigned IPA
         shell: bash
         run: |
           set -euo pipefail
           APP_PATH="$(find build-ios -type d -name 'SmashPlayer.app' -print -quit)"
-          if [[ -z "$APP_PATH" ]]; then
-            echo "SmashPlayer.app not found; build output:"
-            find build-ios -maxdepth 5 -print | head -300
+          if [[ -z "$APP_PATH" || ! -f "$APP_PATH/SmashPlayer" ]]; then
+            echo 'SmashPlayer.app or executable not found'
             exit 1
           fi
+          WEBP_ARCHIVE="$(find build-ios -type f -name libwebp.a -print -quit)"
+          if [[ -z "$WEBP_ARCHIVE" ]]; then
+            echo "Expected WebP static archive was not generated"
+            exit 1
+          fi
+          /usr/bin/file "$WEBP_ARCHIVE"
+          /usr/bin/file "$APP_PATH/SmashPlayer"
+          /usr/bin/plutil -lint "$APP_PATH/Info.plist"
           mkdir -p dist/Payload
           cp -R "$APP_PATH" dist/Payload/
           (cd dist && /usr/bin/zip -qry SmashPlayer-unsigned.ipa Payload)

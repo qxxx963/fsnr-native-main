@@ -46,3 +46,32 @@ helper executables such as `webpmux` from being treated as app bundles.
 
 Scope the iOS path lookup locally to avoid redeclaring `b` in findDataDir.
 The iOS SDK build and device launch still require validation.
+
+## v4: faster GitHub Actions builds
+
+Only the workflow changes; v3 engine fixes are retained. The first run fills
+separate caches for pinned dependencies and CMake feature checks, before the
+engine compilation begins. Xcode intermediate build results are also cached
+after a completed compile step, even if it fails. The workspace path, SDK,
+Xcode, runner image and CMake version scope the configuration/build caches.
+The configuration is rerun using cached results for correctness; Xcode may
+recompile files after a runner change. Only the fsnr target is built and the
+runner's available CPU count determines parallelism. Existing Xcode generator
+and unsigned IPA layout are retained.
+
+Use the workflow_dispatch clean_build checkbox to bypass caches if needed.
+The first build can still take as long as before (or longer while uploading
+caches); later cache hits should speed up the configuration stage. Actual
+time savings and iOS compilation need to be confirmed in GitHub Actions.
+
+
+## v5: WebP archive fix
+
+The previous Xcode build reached final linking but did not generate libwebp.a.
+A small C source is now attached to the vendored webp static library on iOS/Xcode,
+following CMake's documented workaround for object-only library targets.
+WebP functionality stays enabled. This is not yet verified on an Apple runner.
+The workflow is named `iOS build v5` and retains the v4 cache steps.
+Update both `engine/CMakeLists.txt` and `.github/workflows/ios-build.yml` in
+the existing repository, commit, and start the workflow from the new commit.
+Do not rerun an old workflow run, which uses its original commit.
