@@ -10,10 +10,20 @@
 #include <stdexcept>
 #include <iomanip>
 #include <utility>
+#include <unordered_map>
+#include <cmath>
+#include <cctype>
+#include <map>
+#include <set>
 
 namespace {
 using Bytes = std::vector<uint8_t>;
-using Key = std::array<uint8_t,65536>;
+struct Key {
+    std::array<uint8_t,65536> fpd{};
+    std::array<uint32_t,1042> epk{};
+    bool hasEpk = false;
+};
+using TextMap = std::unordered_map<std::string,std::string>;
 uint16_t le16(const uint8_t* p) { return uint16_t(p[0]) | uint16_t(p[1])<<8; }
 uint32_t le32(const uint8_t* p) { return uint32_t(p[0]) | uint32_t(p[1])<<8 | uint32_t(p[2])<<16 | uint32_t(p[3])<<24; }
 uint64_t be64(const uint8_t* p) { uint64_t n=0; for(int i=0;i<8;++i) n=(n<<8)|p[i]; return n; }
@@ -32,7 +42,7 @@ void require(bool ok,const std::string& why) { if(!ok) throw std::runtime_error(
 uint64_t length(std::ifstream& f) { f.seekg(0,std::ios::end); auto n=f.tellg(); require(n>=0,"无法获取文件长度"); f.seekg(0); return uint64_t(n); }
 Bytes read(std::ifstream& f,uint64_t off,size_t n) { Bytes d(n); f.clear(); f.seekg(static_cast<std::streamoff>(off)); if(n) f.read(reinterpret_cast<char*>(d.data()),static_cast<std::streamsize>(n)); require(bool(f),"文件不完整或读取失败"); return d; }
 bool exists(const std::string& p) { return bool(std::ifstream(p,std::ios::binary)); }
-void scramble(Bytes& b,const Key& k) { for(size_t i=0;i<b.size();++i) b[i]^=k[i&65535]; }
+void scramble(Bytes& b,const Key& k) { for(size_t i=0;i<b.size();++i) b[i]^=k.fpd[i&65535]; }
 Key readKey(const std::string& path) {
     std::ifstream f(path,std::ios::binary); require(bool(f),"缺少 hollow-win64vc14-release.exe");
     uint64_t len=length(f); require(len>=64&&len<=128*1024*1024,"不支持该 EXE 文件大小");
@@ -45,8 +55,15 @@ Key readKey(const std::string& path) {
     const uint8_t* tab=at(0x2bf88a0,65536), *pw=at(0x24e75c0,32), *crc=at(0x23aef90,1024);
     require(le32(crc+4)==0x77073096,"不支持该 FHA 主程序的 CRC 表");
     for(int i=0;i<32;++i) require((pw[i]>='0'&&pw[i]<='9')||(pw[i]>='a'&&pw[i]<='f'),"不支持该 FHA 主程序的数据位置");
-    Key key{}; std::copy(tab,tab+key.size(),key.begin()); auto C=[&](uint32_t i){return le32(crc+4*(i&255));};
-    for(uint32_t u=0;u<4096;++u) { uint32_t a=C(((u>>24)&255)^0x41)^0x8c0434; a=(a>>8)^C((u>>16)^a); a=(a>>8)^C((u>>8)^a); uint32_t v=~((a>>8)^C(a^u)); uint8_t be[4]={uint8_t(v>>24),uint8_t(v>>16),uint8_t(v>>8),uint8_t(v)}; Md5 md; md.update(pw,32); md.update(be,4); uint8_t digest[16]; md.final(digest); for(int j=0;j<16;++j) key[u*16+j]^=digest[j]; }
+    Key key{}; std::copy(tab,tab+key.fpd.size(),key.fpd.begin()); auto C=[&](uint32_t i){return le32(crc+4*(i&255));};
+    for(uint32_t u=0;u<4096;++u) { uint32_t a=C(((u>>24)&255)^0x41)^0x8c0434; a=(a>>8)^C((u>>16)^a); a=(a>>8)^C((u>>8)^a); uint32_t v=~((a>>8)^C(a^u)); uint8_t be[4]={uint8_t(v>>24),uint8_t(v>>16),uint8_t(v>>8),uint8_t(v)}; Md5 md; md.update(pw,32); md.update(be,4); uint8_t digest[16]; md.final(digest); for(int j=0;j<16;++j) key.fpd[u*16+j]^=digest[j]; }
+    // The game-specific table is not the ordinary OpenSSL Blowfish table.
+    // Use the locally imported executable only; do not ship any table bytes.
+    try {
+        const auto* bf=at(0x2509710,1042*4);
+        for(size_t i=0;i<key.epk.size();++i) key.epk[i]=be32(bf+i*4);
+        key.hasEpk=true;
+    } catch(const std::exception&) { key.hasEpk=false; }
     return key;
 }
 Bytes inflateBounded(const Bytes& src,size_t limit) {
@@ -56,6 +73,70 @@ Bytes inflateBounded(const Bytes& src,size_t limit) {
     for(;;) { z.next_out=buf.data(); z.avail_out=buf.size(); int r=inflate(&z,Z_NO_FLUSH); size_t n=buf.size()-z.avail_out; require(out.size()<=limit&&n<=limit-out.size(),"解压后数据超出大小限制"); out.insert(out.end(),buf.begin(),buf.begin()+n); if(r==Z_STREAM_END) break; require(r==Z_OK&&n+z.avail_in>0,"压缩数据块无效"); } return out;
 }
 bool ends(const std::string& s,const std::string& suffix) { return s.size()>=suffix.size()&&s.compare(s.size()-suffix.size(),suffix.size(),suffix)==0; }
+// FHA and FSN share the game's modified Blowfish algorithm, but have
+// different initialization tables. See the validated FHA table above.
+struct EpkCipher {
+    std::array<uint32_t,1044> m{};
+    uint32_t F(uint32_t x) const {
+        return (m[18+(x>>24)]+m[22+((x>>16)&255)])^m[26+((x>>8)&255)]^m[30+(x&255)];
+    }
+    void enc(uint32_t& l,uint32_t& r) const {
+        for(int i=0;i<16;++i){l^=m[i];r^=F(l);std::swap(l,r);}
+        std::swap(l,r);l^=m[17];r^=m[16];
+    }
+    void dec(uint32_t& l,uint32_t& r) const {
+        for(int i=17;i>1;--i){l^=m[i];r^=F(l);std::swap(l,r);}
+        std::swap(l,r);l^=m[0];r^=m[1];
+    }
+    EpkCipher(const std::string& stem,const std::array<uint32_t,1042>& t) {
+        std::copy_n(t.begin(),18,m.begin());
+        size_t n=18;
+        for(int k=0;k<4;++k)for(int j=0;j<256;++j)m[18+4*k+j]=t[n++];
+        size_t i=0;
+        for(int p=0;p<18;++p){uint32_t w=0;for(int b=0;b<4;++b){w=(w<<8)|uint8_t(stem[i]);i=(i+1)%stem.size();}m[p]^=w;}
+        uint32_t l=0,r=0;
+        for(int p=0;p<18;p+=2){enc(l,r);m[p]=l;m[p+1]=r;}
+        for(int k=0;k<4;++k)for(int j=0;j<128;++j){enc(l,r);m[18+4*k+2*j]=l;m[19+4*k+2*j]=r;}
+    }
+};
+// Reject malformed UTF-8, surrogate code points, overlong encodings and NUL.
+bool validTextUtf8(const Bytes& b) {
+    for(size_t i=0;i<b.size();) {
+        uint32_t c=b[i++]; if(c==0)return false;if(c<128)continue;
+        unsigned extra=0;uint32_t min=0;
+        if(c>=0xc2&&c<=0xdf){c&=31;extra=1;min=0x80;}
+        else if(c>=0xe0&&c<=0xef){c&=15;extra=2;min=0x800;}
+        else if(c>=0xf0&&c<=0xf4){c&=7;extra=3;min=0x10000;}
+        else return false;
+        if(extra>b.size()-i)return false;
+        for(unsigned j=0;j<extra;++j){uint8_t v=b[i++];if((v&0xc0)!=0x80)return false;c=(c<<6)|(v&63);}
+        if(c<min||c>0x10ffff||(c>=0xd800&&c<=0xdfff))return false;
+    }return true;
+}
+bool decodeEpk(const std::string& path,Bytes& d,const Key& key) {
+    if(!key.hasEpk||d.size()<48||((d.size()-48)&3))return false;
+    size_t n=d.size()-48,plain=be32(d.data()+n+16);
+    if(plain>n||plain<4)return false;
+    size_t slash=path.rfind('/'),start=slash==std::string::npos?0:slash+1;
+    if(path.size()<=start+4)return false;
+    EpkCipher bf(path.substr(start,path.size()-start-4),key.epk);
+    for(size_t i=0;i+8<=n;i+=8){uint32_t l=be32(d.data()+i),r=be32(d.data()+i+4);bf.dec(l,r);for(int j=0;j<4;++j){d[i+j]=uint8_t(l>>(24-8*j));d[i+4+j]=uint8_t(r>>(24-8*j));}}
+    d.resize(plain);
+    if(!(d.size()>=4&&(!memcmp(d.data(),"DAT\n",4)||(d.size()>=5&&!memcmp(d.data(),"DAT\r\n",5)))))return false;
+    return validTextUtf8(d);
+}
+size_t collectEpkText(const Bytes& d,TextMap& texts) {
+    size_t rows=0;std::istringstream in(std::string(d.begin(),d.end()));std::string line;
+    while(std::getline(in,line)) {
+        if(!line.empty()&&line.back()=='\r')line.pop_back();
+        auto a=line.find("::$$$");if(a==std::string::npos||a==0)continue;
+        if(!std::all_of(line.begin(),line.begin()+a,[](char c){return c>='0'&&c<='9';}))continue;
+        auto b=line.find("$$$::",a+5);if(b==std::string::npos||b==a+5||!ends(line,"::")||b+5>line.size()-2)continue;
+        auto label=line.substr(a+5,b-a-5);auto value=line.substr(b+5,line.size()-2-b-5);
+        if(label.rfind("message_",0)==0||label.rfind("flowtext_",0)==0||label.rfind("ir_quiz_",0)==0){texts.emplace(std::move(label),std::move(value));}
+        ++rows;
+    }return rows;
+}
 // Only structural metadata is exported, never decoded game contents.
 std::string hexPrefix(const Bytes& d,size_t limit) {
     std::ostringstream o; o<<std::hex<<std::setfill('0');
@@ -101,12 +182,129 @@ void sampleInfo(std::ostream& diagnostics,const std::string& nm,const Bytes& d) 
     }
     diagnostics<<'\n';
 }
-FhaArchiveInfo inspect(const std::string& path,const std::string& name,const Key& key,Bytes& png,std::ostream& inventory,std::ostream& diagnostics) {
+// The paths are from the user's v0.5 inventory. Prefer the @2x images in
+// pack00m, falling back to @4x in pack00d or the ordinary-resolution images.
+struct TitleAssets {
+    std::array<Bytes,4> images;
+    std::array<int,4> quality{};
+};
+int titleSlot(const std::string& nm,int& quality) {
+    const std::string prefix="root/data/fuzz/release/root/resident/gui/textures/02_title/";
+    if(nm.compare(0,prefix.size(),prefix)!=0) return -1;
+    const char* stems[]={"title_01","title_02","title_03","mainlogo_ck"};
+    for(int i=0;i<4;++i) {
+        std::string base=prefix+stems[i];
+        if(nm==base+"@2x.webp") {quality=3;return i;}
+        if(nm==base+".webp") {quality=2;return i;}
+        if(nm==base+"@4x.webp") {quality=1;return i;}
+    }
+    return -1;
+}
+// Limited linear reader: only the original first KS file, not the game's VM.
+// Resolve the official Chinese EPK label first; KS Japanese is an explicit fallback.
+std::string cleanText(const std::string& line) {
+    std::string result;
+    for(size_t i=0;i<line.size();) {
+        if(line[i]=='[') {size_t end=line.find(']',i+1); if(end!=std::string::npos) {
+            auto tag=line.substr(i+1,end-i-1); if(tag=="r"||tag=="lr") result+='\n';
+            i=end+1;continue;
+        }}
+        result+=line[i++];
+    }
+    while(!result.empty()&&(result.back()=='\r'||result.back()=='\n'||result.back()==' '))result.pop_back();
+    return result;
+}
+void parseOpening(const Bytes& d,const TextMap& texts,FhaProbeResult& out) {
+    std::istringstream in(std::string(d.begin(),d.end())); std::string line,page;
+    auto flush=[&](){if(!page.empty()){out.openingPages.push_back(std::move(page));page.clear();}};
+    while(std::getline(in,line)) {
+        if(line.compare(0,3,"\xef\xbb\xbf")==0)line.erase(0,3);
+        if(!line.empty()&&line.back()=='\r')line.pop_back();
+        if(line.rfind("*page",0)==0){flush();continue;}
+        if(!line.empty()&&line[0]=='@') {++out.openingCommands;if(line=="@pg")flush();else if(line=="@r"&&!page.empty())page+='\n';continue;}
+        if(line.rfind("$$$message_",0)!=0)continue;
+        size_t pos=line.find(";;"),end=line.find("$$$",3);if(end==std::string::npos)continue;
+        auto it=texts.find(line.substr(3,end-3));
+        std::string text;
+        if(it!=texts.end()) { text=cleanText(it->second); if(!text.empty()) ++out.openingChinese; }
+        if(text.empty()) {
+            if(pos==std::string::npos)continue;
+            text=cleanText(line.substr(pos+2));if(text.empty())continue;
+            ++out.openingFallback;
+        }
+        if(!page.empty()&&page.back()!='\n')page+='\n';
+        page+=text;++out.openingMessages;
+    }flush();
+}
+// Parse only the verified GUTL string-pool structure. This does not interpret
+// widget properties, animation tracks or coordinates.
+size_t layoutStringCount(const Bytes& d) {
+    if(d.size()<32||memcmp(d.data(),"GUTL",4)||le32(d.data()+4)!=d.size())return 0;
+    size_t index=le32(d.data()+16), values=le32(d.data()+24), pool=le32(d.data()+28);
+    if(index<32||index>values||values>pool||pool>=d.size()||(values-index)%4)return 0;
+    // Offsets in the table may have a different base; count NUL-terminated
+    // printable runs in the final string pool, without assigning semantics.
+    size_t count=0,len=0;
+    for(size_t i=pool;i<d.size();++i){unsigned c=d[i];if(c==0){if(len>=2)++count;len=0;}else if(c>=32&&c<127)++len;else len=0;}
+    return count;
+}
+void collectPreview(const std::string& nm,const Bytes& d,FhaProbeResult& r) {
+    const std::string pre="root/data/fuzz/release/root/resident/gui/";
+    if(nm==pre+"layers/title_h.gutb")r.layoutStrings=layoutStringCount(d);
+    else if(nm==pre+"textures/hollow/mp_huyuki_day.webp")r.mapImage=d;
+    else if(nm==pre+"font/FOT-TsukuMinPr6N-M.otf")r.readerFont=d;
+    else if(nm==pre+"font/TT-arshanghaisongg30_db.ttf")r.uiFont=d;
+    else if(nm=="root/data/fuzz/release/root/resident/sound/se14_decide_title.fcd") {
+        // This actual resident SE has an unencrypted Ogg stream at its FCD offset.
+        if(d.size()>=16&&!memcmp(d.data(),"FCD\0",4)) {
+            size_t off=be32(d.data()+8); if(off>=12&&off<=d.size()-4&&!memcmp(d.data()+off,"OggS",4))r.clickOgg.assign(d.begin()+off,d.end());
+        }
+    } else {
+        const char* stems[]={"t_newgame_3","t_continue_3","t_config_3"};
+        for(size_t i=0;i<3;++i)if(nm==pre+"textures/02_title/"+stems[i]+"@2x.webp")r.titleButtons[i]=d;
+    }
+}
+bool previewSample(const std::string& nm) {
+    const std::string pre="root/data/fuzz/release/root/resident/gui/";
+    return nm=="root/data/kag/真・冒頭-01.ks"||nm==pre+"layers/title_h.gutb"||
+        nm==pre+"textures/hollow/mp_huyuki_day.webp"||nm==pre+"font/FOT-TsukuMinPr6N-M.otf"||nm==pre+"font/TT-arshanghaisongg30_db.ttf"||
+        nm=="root/data/fuzz/release/root/resident/sound/se14_decide_title.fcd"||
+        nm==pre+"textures/02_title/t_newgame_3@2x.webp"||nm==pre+"textures/02_title/t_continue_3@2x.webp"||nm==pre+"textures/02_title/t_config_3@2x.webp";
+}
+FhaArchiveInfo inspect(const std::string& path,const std::string& name,const Key& key,Bytes& png,TitleAssets& title,FhaProbeResult& preview,std::ostream& inventory,std::ostream& diagnostics) {
     std::ifstream f(path,std::ios::binary); require(bool(f),"无法打开："+name); uint64_t len=length(f); require(len>=56,"FPD 文件不完整："+name); auto h=read(f,0,56); require(!memcmp(h.data(),"FPD\0",4),"不是 FPD 格式："+name); uint32_t ver=be32(h.data()+4); uint64_t n=be64(h.data()+8), base=be64(h.data()+16); require((ver==1||ver==2)&&base>=56&&base<=len&&base-56<=64*1024*1024&&n<=(base-56)/32,"FPD 索引无效："+name);
     auto idx=read(f,56,size_t(base-56)); scramble(idx,key); Bytes names(idx.begin()+size_t(n*32),idx.end()); if(ver==2) names=inflateBounded(names,128*1024*1024);
     FhaArchiveInfo info{name,size_t(n),0,0,0};
-    size_t samples=0;
+    size_t samples=0; Bytes openingScript; TextMap chineseTexts;
     for(uint64_t i=0;i<n;++i) { auto p=idx.data()+i*32; auto no=be64(p), off=be64(p+8), size=be64(p+16), raw=be64(p+24); require(no<names.size()&&off<=len-base&&size<=len-base-off,"FPD 条目无效："+name); auto s=names.begin()+size_t(no), e=std::find(s,names.end(),0); require(e!=names.end(),"FPD 资源名称无效："+name); std::string nm(s,e); inventory<<name<<"\t"<<size<<"\t"<<raw<<"\t"<<nm<<"\n"; if(ends(nm,".ks")||ends(nm,".fcf")) ++info.scenarios; if(ends(nm,".epk")) ++info.textTables; if(nm.find("title")!=std::string::npos&&(ends(nm,".gut")||ends(nm,".gutb"))) ++info.titleLayouts;
+        if(name=="obb/pack00m.bin"||name=="obb/pack00d.bin") {
+            int quality=0, slot=titleSlot(nm,quality);
+            if(slot>=0&&quality>title.quality[slot]&&size>0&&size<=16*1024*1024&&raw<=16*1024*1024) {
+                try {
+                    auto image=read(f,base+off,size_t(size)); scramble(image,key);
+                    if(raw) {image=inflateBounded(image,size_t(raw));require(image.size()==raw,"图片解压长度不匹配");}
+                    require(image.size()>=12&&!memcmp(image.data(),"RIFF",4)&&!memcmp(image.data()+8,"WEBP",4),"WebP 文件头无效");
+                    title.images[slot]=std::move(image);title.quality[slot]=quality;
+                    diagnostics<<"  标题素材读取通过："<<nm<<'\n';
+                }catch(const std::exception& e){diagnostics<<"  标题素材读取失败："<<nm<<"："<<e.what()<<'\n';}
+            }
+        }
+        if(name=="obb/pack00m.bin"&&previewSample(nm)&&size>0&&size<=32*1024*1024&&raw<=32*1024*1024) {
+            try {auto d=read(f,base+off,size_t(size));scramble(d,key);if(raw){d=inflateBounded(d,size_t(raw));require(d.size()==raw,"预览资源长度错误");}if(nm=="root/data/kag/真・冒頭-01.ks") openingScript=std::move(d); else collectPreview(nm,d,preview);}
+            catch(const std::exception& e){diagnostics<<"  预览资源失败："<<nm<<"："<<e.what()<<'\n';}
+        }
+        if(name=="obb/pack00m.bin"&&nm.rfind("root/data/locale/ck/epk/",0)==0&&ends(nm,".epk")) {
+            try {
+                require(size>0&&size<=16*1024*1024&&raw<=16*1024*1024,"EPK 大小超出限制");
+                auto d=read(f,base+off,size_t(size));scramble(d,key);
+                if(raw){d=inflateBounded(d,size_t(raw));require(d.size()==raw,"EPK 解压长度不匹配");}
+                require(decodeEpk(nm,d,key),"EPK DAT 文件头或 UTF-8 校验失败");
+                preview.chineseRows+=collectEpkText(d,chineseTexts);++preview.chineseTables;
+            } catch(const std::exception& e) {
+                ++preview.failedChineseTables;
+                diagnostics<<"  中文 EPK 读取失败："<<nm<<"："<<e.what()<<'\n';
+            }
+        }
         if(isSample(nm)&&size&&samples<48&&size<=4*1024*1024&&raw<=4*1024*1024) {
             ++samples;
             try {
@@ -117,15 +315,16 @@ FhaArchiveInfo inspect(const std::string& path,const std::string& name,const Key
         }
         if(nm=="root/data/bootlogo/attention_ck.png"&&name=="boot.dat") { require(size<=64*1024*1024&&raw<=64*1024*1024,"启动图片过大"); png=read(f,base+off,size_t(size)); scramble(png,key); if(raw) {png=inflateBounded(png,size_t(raw)); require(png.size()==raw,"启动图片长度无效");} const uint8_t sig[]={137,80,78,71,13,10,26,10}; require(png.size()>=8&&!memcmp(png.data(),sig,8),"启动 PNG 图片校验失败"); }
     }
+    if(!openingScript.empty())parseOpening(openingScript,chineseTexts,preview);
     return info;
 }
 }
 bool fhaProbe(const std::string& dir,FhaProbeResult& r,std::string& error) {
     r={}; error.clear();
     std::ostringstream report, inventory, diagnostics;
-    report<<"FHA 资源检测报告 v0.5（仅用于诊断）\n";
+    report<<"FHA 资源检测报告 v0.11（流程兼容测试）\n";
     inventory<<"资源包\t存储大小（字节）\t原始大小字段（字节）\t资源原始路径\n";
-    size_t total=0;
+    size_t total=0; TitleAssets title;
     auto finish=[&](){ r.report=report.str(); r.inventory=inventory.str(); };
     try {
         auto key=readKey(dir+"/hollow-win64vc14-release.exe");
@@ -143,13 +342,24 @@ bool fhaProbe(const std::string& dir,FhaProbeResult& r,std::string& error) {
             // Stage each archive's output. An invalid archive must not publish
             // partially validated entries or invalidate the other archives.
             try {
-                Bytes image; std::ostringstream items, samples;
-                auto info=inspect(path,name,key,image,items,samples);
+                Bytes image; TitleAssets localTitle; FhaProbeResult localPreview; std::ostringstream items, samples;
+                auto info=inspect(path,name,key,image,localTitle,localPreview,items,samples);
                 total+=info.entries;
                 report<<name<<": "<<info.entries<<" 个条目，"<<info.scenarios<<" 个剧本，"<<info.textTables<<" 个 EPK 文本表，"<<info.titleLayouts<<" 个标题布局\n";
                 inventory<<items.str();
                 if(!samples.str().empty()) diagnostics<<"资源包："<<name<<'\n'<<samples.str();
                 if(!image.empty()) r.bootImage=std::move(image);
+                for(size_t i=0;i<title.images.size();++i) if(localTitle.quality[i]>title.quality[i]) {
+                    title.images[i]=std::move(localTitle.images[i]); title.quality[i]=localTitle.quality[i];
+                }
+                if(name=="obb/pack00m.bin") {
+                    r.titleButtons=std::move(localPreview.titleButtons);r.mapImage=std::move(localPreview.mapImage);
+                    r.clickOgg=std::move(localPreview.clickOgg);r.readerFont=std::move(localPreview.readerFont);r.uiFont=std::move(localPreview.uiFont);
+                    r.openingPages=std::move(localPreview.openingPages);r.openingMessages=localPreview.openingMessages;
+                    r.openingCommands=localPreview.openingCommands;r.layoutStrings=localPreview.layoutStrings;
+                    r.chineseTables=localPreview.chineseTables;r.failedChineseTables=localPreview.failedChineseTables;r.chineseRows=localPreview.chineseRows;
+                    r.openingChinese=localPreview.openingChinese;r.openingFallback=localPreview.openingFallback;
+                }
                 r.archives.push_back(info);
             } catch(const std::exception& e) {
                 ++r.skippedArchives;
@@ -157,13 +367,169 @@ bool fhaProbe(const std::string& dir,FhaProbeResult& r,std::string& error) {
                 if(required && error.empty()) error=e.what();
             }
         }
+        for(size_t i=0;i<3;++i) r.titleBackgrounds[i]=std::move(title.images[i]);
+        r.titleLogo=std::move(title.images[3]);
+        report<<"\n标题背景素材："<<std::count_if(r.titleBackgrounds.begin(),r.titleBackgrounds.end(),[](const Bytes& b){return !b.empty();})<<"/3；中文 Logo："<<(r.titleLogo.empty()?"未找到":"WebP 文件头校验通过")<<'\n';
         if(r.bootImage.empty()&&error.empty()) error="缺少简体中文启动警告图片";
         report<<"\n通过验证的 FPD 条目总数："<<total<<"；通过的资源包："<<r.archives.size()<<"；缺失的资源包："<<r.missingArchives<<"；跳过的资源包："<<r.skippedArchives<<"\n启动图片 PNG 文件头校验："<<(r.bootImage.empty()?"未通过":"通过")<<"\n";
         if(!error.empty()) report<<"必需启动资源检测失败："<<error<<'\n';
         report<<"\n标题及剧本结构诊断（不包含游戏文本或图片）：\n"<<diagnostics.str();
-        report<<"\n完整资源索引已包含所有通过验证的 FPD 条目。\nEPK 文本、标题菜单、剧情执行及音频：本检测版尚未实现。\n";
+        report<<"\n完整资源索引已包含所有通过验证的 FPD 条目。\n本版增加按消息边界的剧情演出、内部素材按需读取、明文 Ogg/WAV 播放和四日地图测试入口。原版 GUTL 控件、完整剧情指令、加密语音及原版事件解锁未实现。\n";
+        report<<"\n综合预览：首段剧本页="<<r.openingPages.size()<<"，文本段="<<r.openingMessages<<"，@指令行（原始统计）="<<r.openingCommands<<"，GUTL 可打印字符串候选="<<r.layoutStrings<<"；地图贴图="<<(!r.mapImage.empty()?"已读取":"缺失")<<"；菜单 Ogg="<<(!r.clickOgg.empty()?"已读取":"缺失")<<"；阅读字体="<<(!r.readerFont.empty()?"已读取":"缺失")<<'\n';
+        report<<"官方简体中文 EPK：通过="<<r.chineseTables<<"；失败="<<r.failedChineseTables<<"；文本记录="<<r.chineseRows<<"；首段中文匹配="<<r.openingChinese<<"/"<<r.openingMessages<<"；日文回退="<<r.openingFallback<<'\n';
         finish(); return error.empty();
     } catch(const std::exception& e) {
         error=e.what(); report<<"资源检测失败："<<error<<'\n'; finish(); return false;
     }
+}
+
+// The inner pack files can be gigabytes in size. Keep only their index and
+// read individual byte ranges on demand; never inflate/copy the whole pack.
+namespace {
+struct FhaEntry { std::string file; uint64_t offset=0,size=0,raw=0,keypos=0; float scale=1; };
+std::string asciiLower(std::string s){for(char& c:s)if(c>='A'&&c<='Z')c+=32;return s;}
+std::string stemName(std::string s){auto slash=s.find_last_of("/\\");if(slash!=std::string::npos)s.erase(0,slash+1);auto dot=s.rfind('.');if(dot!=std::string::npos)s.resize(dot);return asciiLower(s);}
+std::vector<std::string> splitBy(const std::string& s,const std::string& delim){std::vector<std::string> v;size_t p=0;for(;;){auto q=s.find(delim,p);v.push_back(s.substr(p,q==std::string::npos?q:q-p));if(q==std::string::npos)break;p=q+delim.size();}return v;}
+std::string trimSpace(std::string s){while(!s.empty()&&std::isspace((unsigned char)s.back()))s.pop_back();size_t i=0;while(i<s.size()&&std::isspace((unsigned char)s[i]))++i;return s.substr(i);}
+Bytes loadEntry(const FhaEntry& e,const Key& k){
+    require(e.size<=64ull*1024*1024&&e.raw<=64ull*1024*1024,"单个资源超过64MB限制");
+    std::ifstream f(e.file,std::ios::binary);require(bool(f),"资源包无法打开");auto d=read(f,e.offset,size_t(e.size));
+    for(size_t i=0;i<d.size();++i)d[i]^=k.fpd[(e.keypos+i)&65535];
+    if(e.raw){d=inflateBounded(d,size_t(e.raw));require(d.size()==e.raw,"资源长度错误");}return d;
+}
+std::map<std::string,FhaEntry> runtimeIndex(const std::string& path,const Key& k){
+    std::ifstream f(path,std::ios::binary);require(bool(f),"无法打开资源包");auto len=length(f);require(len>=56,"资源包太短");auto h=read(f,0,56);require(!memcmp(h.data(),"FPD\0",4),"非FPD资源包");auto n=be64(h.data()+8),base=be64(h.data()+16);auto ver=be32(h.data()+4);
+    require((ver==1||ver==2)&&base>=56&&base<=len&&base-56<=64*1024*1024&&n<=(base-56)/32,"FPD索引异常");auto idx=read(f,56,size_t(base-56));scramble(idx,k);Bytes names(idx.begin()+size_t(n*32),idx.end());if(ver==2)names=inflateBounded(names,128*1024*1024);
+    std::map<std::string,FhaEntry> entries;
+    for(size_t i=0;i<n;++i){auto p=idx.data()+i*32;auto no=be64(p),off=be64(p+8),size=be64(p+16),raw=be64(p+24);require(no<names.size()&&off<=len-base&&size<=len-base-off,"FPD条目范围异常");auto s=names.begin()+size_t(no),e=std::find(s,names.end(),0);require(e!=names.end(),"名称未终止");entries.emplace(std::string(s,e),FhaEntry{path,base+off,size,raw,0,1});}return entries;
+}
+struct Command {std::string name;std::map<std::string,std::string> a;std::string get(const std::string& k)const{auto i=a.find(k);return i==a.end()?"":i->second;}int num(const std::string& k,int def=0)const{try{return std::stoi(get(k));}catch(...){return def;}}};
+Command parseCommand(const std::string& line){Command c;size_t i=1;while(i<line.size()&&!std::isspace((unsigned char)line[i]))c.name+=line[i++];while(i<line.size()){while(i<line.size()&&std::isspace((unsigned char)line[i]))++i;if(i>=line.size()||line[i]==';')break;size_t b=i;while(i<line.size()&&line[i]!='='&&!std::isspace((unsigned char)line[i]))++i;if(i>=line.size()||line[i]!='='){while(i<line.size()&&!std::isspace((unsigned char)line[i]))++i;continue;}auto key=line.substr(b,i-b);++i;std::string val;if(i<line.size()&&(line[i]=='\"'||line[i]=='\'')){char q=line[i++];while(i<line.size()&&line[i]!=q)val+=line[i++];if(i<line.size())++i;}else{while(i<line.size()&&!std::isspace((unsigned char)line[i]))val+=line[i++];}c.a[key]=val;}return c;}
+void applyLayer(FhaFrame& st,FhaLayer l){auto it=std::find_if(st.layers.begin(),st.layers.end(),[&](const FhaLayer& a){return a.index==l.index;});if(it!=st.layers.end())*it=std::move(l);else if(st.layers.size()<24)st.layers.push_back(std::move(l));std::sort(st.layers.begin(),st.layers.end(),[](const FhaLayer&a,const FhaLayer&b){return a.index<b.index;});}
+void parseScene(const Bytes& bytes,const TextMap& texts,FhaScene& out){
+    std::istringstream in(std::string(bytes.begin(),bytes.end()));std::string line;FhaFrame st;st.background="black";
+    auto emit=[&](std::string text){if(text.empty())return;st.text=std::move(text);out.frames.push_back(st);st.text.clear();st.sounds.clear();st.voice.clear();st.transitionMs=0;st.waitMs=0;};
+    auto transition=[&](const Command& c){st.transitionMs=std::clamp(c.num("time"),0,2500);};
+    auto fg=[&](const Command& c,const std::string& asset,int index){FhaLayer l;l.asset=asset;l.position=c.get("pos");l.index=index;l.alpha=std::clamp(c.num("opacity",255),0,255)/255.f;l.explicitXY=c.a.count("left")||c.a.count("top");l.x=c.num("left");l.y=c.num("top");if(!l.asset.empty())applyLayer(st,std::move(l));};
+    while(std::getline(in,line)){
+        if(line.compare(0,3,"\xef\xbb\xbf")==0)line.erase(0,3);line=trimSpace(line);if(line.empty()||line[0]==';'||line[0]=='*')continue;
+        if(line.rfind("$$$message_",0)==0){auto end=line.find("$$$",3);if(end==std::string::npos)continue;auto it=texts.find(line.substr(3,end-3));std::string t;if(it!=texts.end())t=cleanText(it->second);if(!t.empty())++out.matched;else{auto pos=line.find(";;");if(pos==std::string::npos)continue;t=cleanText(line.substr(pos+2));if(t.empty())continue;++out.fallback;}emit(std::move(t));continue;}
+        if(line[0]!='@')continue;auto c=parseCommand(line);auto n=c.name,s=c.get("storage");++out.commands;
+        if(n=="fadein"){if(!s.empty())st.background=s;st.layers.clear();transition(c);}
+        else if(n=="dash"){if(c.get("layer")=="base"&&!s.empty())st.background=s;else ++out.unsupported[n];transition(c);}
+        else if(n=="rep"){if(!c.get("bg").empty())st.background=c.get("bg");st.layers.clear();auto a=splitBy(c.get("storages"),","),ids=splitBy(c.get("indexes"),","),xs=splitBy(c.get("lefts"),","),ys=splitBy(c.get("tops"),","),ps=splitBy(c.get("opacities"),",");for(size_t i=0;i<a.size();++i){Command copy=c;int id=1000+int(i);try{if(i<ids.size())id=std::stoi(ids[i]);}catch(...){}if(i<xs.size()&&!xs[i].empty())copy.a["left"]=xs[i];if(i<ys.size()&&!ys[i].empty())copy.a["top"]=ys[i];if(i<ps.size()&&!ps[i].empty())copy.a["opacity"]=ps[i];fg(copy,a[i],id);}transition(c);}
+        else if(n=="fg"){fg(c,s,c.num("index",1000));transition(c);}
+        else if(n=="chgfg"){
+            auto matches=[&](const FhaLayer& l){return (c.get("last").empty()||l.asset==c.get("last"))&&(c.get("pos").empty()||l.position==c.get("pos"))&&(!c.a.count("index")||l.index==c.num("index"));};
+            auto it=std::find_if(st.layers.rbegin(),st.layers.rend(),matches);
+            if(!s.empty()&&it!=st.layers.rend()){it->asset=s;if(c.a.count("opacity"))it->alpha=std::clamp(c.num("opacity"),0,255)/255.f;}
+            else if(!s.empty()&&st.layers.empty())fg(c,s,c.num("index",1000));else ++out.unsupported["chgfg:target"];
+            transition(c);
+        }
+        else if(n=="clfg"){
+            auto names=splitBy(c.get("storages"),",");auto pos=c.get("pos");
+            if(s.empty()&&c.get("storages").empty()&&pos.empty()&&!c.a.count("layer")&&!c.a.count("range"))st.layers.clear();
+            else {auto before=st.layers.size();st.layers.erase(std::remove_if(st.layers.begin(),st.layers.end(),[&](const FhaLayer& l){return (!s.empty()&&l.asset==s)||(!c.get("storages").empty()&&std::find(names.begin(),names.end(),l.asset)!=names.end())||(!pos.empty()&&l.position==pos);}),st.layers.end());if(before==st.layers.size())++out.unsupported["clfg:target"];}
+            transition(c);
+        }
+        else if(n=="movefg"){for(auto& l:st.layers)if(s.empty()||l.asset==s){if(c.a.count("left")){l.x=c.num("left");l.explicitXY=true;}if(c.a.count("top")){l.y=c.num("top");l.explicitXY=true;}if(c.a.count("opacity"))l.alpha=std::clamp(c.num("opacity"),0,255)/255.f;}transition(c);}
+        else if(n=="play"){st.bgm=s;st.bgmVolume=std::clamp(c.num("volume",100),0,100);st.bgmLoop=c.get("loop")!="false"&&c.get("loop")!="0";}
+        else if(n=="fadebgm")st.bgmVolume=std::clamp(c.num("volume",100),0,100);
+        else if(n=="playstop")st.bgm.clear();
+        else if(n=="say"){st.voice=s;}
+        else if(n=="se"&&!s.empty())st.sounds.push_back({s,std::clamp(c.num("volume",100),0,100),false});
+        else if(n=="seloop"){st.ambient=s;st.ambientVolume=std::clamp(c.num("volume",100),0,100);}
+        else if(n=="sestop"){if(s.empty()||stemName(s)==stemName(st.ambient))st.ambient.clear();}
+        else if(n=="fadese"){if(s.empty()||stemName(s)==stemName(st.ambient))st.ambientVolume=std::clamp(c.num("volume",100),0,100);else ++out.unsupported["fadese:target"];}
+        else if(n=="setnighttime")st.night=true;
+        else if(n=="setdaytime")st.night=false;
+        else if(n=="wait")st.waitMs=std::min(2000,st.waitMs+std::clamp(c.num("time"),0,2000));
+        else if(n=="transex")transition(c);
+        else if(n=="return"){out.ended=true;break;}
+        else if(n=="r"||n=="pg"||n=="p"||n=="setmenumode"){} // message-boundary reader; not original page formatting
+        else ++out.unsupported[n];
+    }
+}
+}
+struct FhaRuntime {Key key;std::map<std::string,FhaEntry> files;std::map<std::pair<std::string,std::string>,FhaEntry> assets;TextMap texts;};
+std::shared_ptr<FhaRuntime> fhaOpenRuntime(const std::string& dir,std::string& diagnostics){
+    auto r=std::make_shared<FhaRuntime>();std::ostringstream log;
+    try{r->key=readKey(dir+"/hollow-win64vc14-release.exe");}catch(const std::exception& e){diagnostics=e.what();return {};}
+    for(const char* n:{"boot.dat","smashboot.dat","pldep.dat","obb/pack00d.bin","obb/pack00m.bin","obb/pack01d.bin","obb/pack10d.bin","obb/pack11d.bin","obb/pack12d.bin","obb/pack13d.bin","obb/mge00.bin","obb/mge01.bin"}){
+        std::string path=dir+"/"+n;if(!exists(path)&&std::string(n).rfind("obb/",0)==0)path=dir+"/"+std::string(n+4);if(!exists(path))continue;
+        try{auto index=runtimeIndex(path,r->key);for(auto& kv:index)r->files[kv.first]=kv.second;
+            for(auto& kv:index){auto& name=kv.first;if(name.rfind("pack/fileinfo_",0)!=0||!ends(name,".txt"))continue;auto b=loadEntry(kv.second,r->key);std::istringstream in(std::string(b.begin(),b.end()));std::string line;size_t count=0,bad=0;while(std::getline(in,line)){if(line.compare(0,3,"\xef\xbb\xbf")==0)line.erase(0,3);auto a=splitBy(trimSpace(line),"::");if(a.size()<8)continue;auto dat=index.find("pack/"+a[2]);if(dat==index.end()){++bad;continue;}try{uint64_t off=std::stoull(a[3]),sz=std::stoull(a[4]);auto e=dat->second;if(e.raw||off>e.size||sz>e.size-off){++bad;continue;}e.offset+=off;e.keypos=off;e.size=sz;e.raw=0;try{e.scale=std::stof(a[7]);}catch(...){}r->assets[{asciiLower(a[0]),asciiLower(a[1])}]=e;++count;}catch(...){++bad;}}
+                log<<"内部资源索引 "<<name<<"："<<count<<" 条，异常 "<<bad<<" 条\n";}
+        }catch(const std::exception& e){log<<"运行索引跳过 "<<n<<"："<<e.what()<<'\n';}
+    }
+    size_t good=0,bad=0;for(auto& kv:r->files)if(kv.first.rfind("root/data/locale/ck/epk/",0)==0&&ends(kv.first,".epk")){try{auto d=loadEntry(kv.second,r->key);require(decodeEpk(kv.first,d,r->key),"EPK 无效");collectEpkText(d,r->texts);++good;}catch(...){++bad;}}
+    log<<"运行索引：普通文件 "<<r->files.size()<<"，内部素材 "<<r->assets.size()<<"，中文文本表 "<<good<<"，失败 "<<bad<<'\n';diagnostics=log.str();return r;
+}
+std::vector<std::string> fhaScenes(const FhaRuntime& r,int day,int location){
+    static const char* places[]={"衛宮邸","学校","街編","柳洞寺"};std::vector<std::string> out;if(day<1||day>4||location<0||location>3)return out;std::string prefix="root/data/kag/"+std::string(places[location])+"・"+std::to_string(day)+"日目-";
+    for(auto& kv:r.files)if(kv.first.rfind(prefix,0)==0&&ends(kv.first,".ks"))out.push_back(kv.first);return out;
+}
+bool fhaLoadScene(FhaRuntime& r,const std::string& path,FhaScene& scene,std::string& error){scene={};error.clear();try{auto it=r.files.find(path);require(it!=r.files.end()&&path.rfind("root/data/kag/",0)==0&&ends(path,".ks"),"没有找到指定剧本");auto d=loadEntry(it->second,r.key);parseScene(d,r.texts,scene);require(!scene.frames.empty(),"剧本没有可显示的文本");return true;}catch(const std::exception& e){error=e.what();return false;}}
+bool fhaLoadAsset(FhaRuntime& r,const std::string& name,bool audio,Bytes& out,std::string& error){
+    out.clear();error.clear();try{FhaEntry e;bool found=false;auto base=stemName(name);auto direct=r.files.find(name);if(direct!=r.files.end()){e=direct->second;found=true;}
+        const std::vector<std::string> exts=audio?std::vector<std::string>{"fcd","ogg","wav"}:std::vector<std::string>{"webp","png"};
+        for(auto& ext:exts)if(!found){auto it=r.assets.find({base,ext});if(it!=r.assets.end()){e=it->second;found=true;}}
+        if(!found)for(auto& kv:r.files){if(stemName(kv.first)!=base)continue;for(auto& ext:exts)if(ends(asciiLower(kv.first),"."+ext)){e=kv.second;found=true;break;}if(found)break;}
+        require(found,"未找到素材："+name);auto d=loadEntry(e,r.key);
+        if(audio){size_t off=0;if(d.size()>=12&&!memcmp(d.data(),"FCD\0",4)){off=be32(d.data()+8);require(off<=d.size()&&d.size()-off>=4,"FCD 偏移异常");}require(d.size()-off>=4&&(!memcmp(d.data()+off,"OggS",4)||(!memcmp(d.data()+off,"RIFF",4))),"FCD 音频负载未验证（可能为加密音频）");out.assign(d.begin()+off,d.end());}
+        else {require(d.size()>=8&&(!memcmp(d.data(),"\x89PNG\r\n\x1a\n",8)||(d.size()>=12&&!memcmp(d.data(),"RIFF",4)&&!memcmp(d.data()+8,"WEBP",4))),"图片文件头异常");out=std::move(d);}return true;
+    }catch(const std::exception& e){error=e.what();return false;}
+}
+
+namespace {
+int flowInt(const std::string& s) {try{size_t used=0;int v=std::stoi(s,&used);return used==s.size()&&v>=0?v:-1;}catch(...){return -1;}}
+bool flowFlag(const std::string& raw,FhaFlagOp& out){auto a=splitBy(raw,"//");if(a.size()!=3||a[0].empty())return false;try{size_t x=0,y=0;int op=std::stoi(a[1],&x),v=std::stoi(a[2],&y);if(x!=a[1].size()||y!=a[2].size())return false;out={a[0],op,v};return true;}catch(...){return false;}}
+std::string flowLabel(const TextMap& texts,std::string s){auto a=s.find("$$$"),b=a==std::string::npos?a:s.find("$$$",a+3);if(b!=std::string::npos){auto it=texts.find(s.substr(a+3,b-a-3));if(it!=texts.end()&&!it->second.empty())return cleanText(it->second);return {}; }return s;}
+}
+std::vector<std::string> fhaFlowFiles(const FhaRuntime& r){std::vector<std::string> out;for(auto& kv:r.files)if(kv.first.rfind("root/data/kag/",0)==0&&ends(kv.first,".fcf"))out.push_back(kv.first);return out;}
+bool fhaLoadFlow(FhaRuntime& r,const std::string& path,FhaFlow& flow,std::string& error){
+    flow={};error.clear();try{auto it=r.files.find(path);require(it!=r.files.end()&&path.rfind("root/data/kag/",0)==0&&ends(path,".fcf"),"找不到 FCF 流程文件");auto data=loadEntry(it->second,r.key);require(validTextUtf8(data),"FCF 不是有效 UTF-8");flow.path=path;std::istringstream in(std::string(data.begin(),data.end()));std::string line;std::getline(in,line);flow.title=trimSpace(line);
+    struct Route{int id,from,to;};std::vector<Route> routes;std::map<int,std::map<int,FhaFlowEdge>> selectors,sceneChecks;
+    while(std::getline(in,line)){line=trimSpace(line);if(line.empty())continue;auto a=splitBy(line,"'");if(a.size()<11)continue;auto semi=a[0].find(';');if(semi==std::string::npos)continue;auto type=a[0].substr(semi+1);int id=flowInt(a[1]);if(id<0)continue;
+        if(type=="ROUTE"){if(a.size()<14){++flow.invalidRoutes;continue;}int from=flowInt(a[12]),to=flowInt(a[13]);if(from<0||to<0){++flow.invalidRoutes;continue;}routes.push_back({id,from,to});continue;}
+        FhaFlowNode n;n.id=id;n.type=type;n.label=flowLabel(r.texts,a[10]);n.detail=a[10];
+        if(type=="SCENE"){std::ostringstream name;name<<path.substr(0,path.size()-4)<<'-'<<std::setw(2)<<std::setfill('0')<<id<<".ks";n.script=name.str();n.hasScript=r.files.count(n.script)>0;
+            int count=a.size()>11?flowInt(a[11]):-1;if(count>=0&&count<=256&&size_t(12+count)<=a.size()){
+                for(int i=0;i<count;++i){auto fields=splitBy(a[12+i],":");int checks=fields.empty()?-1:flowInt(fields[0]);if(checks<0||fields.size()!=size_t(checks+4))continue;int to=flowInt(fields[fields.size()-2]),route=flowInt(fields.back());if(to<0||route<0)continue;FhaFlowEdge e{route,to,"",a[12+i]};e.checksKnown=true;e.order=i;for(int j=0;j<checks;++j){FhaFlagOp c;if(!flowFlag(fields[1+j],c)||c.op<0||c.op>5){e.checksKnown=false;break;}e.checks.push_back(c);}sceneChecks[id][route]=std::move(e);}
+                if(size_t(12+count)<a.size()){auto fields=splitBy(a[12+count],":");int effects=fields.empty()?-1:flowInt(fields[0]);if(effects>=0&&fields.size()==size_t(effects+1)){for(int j=0;j<effects;++j){FhaFlagOp op;if(flowFlag(fields[1+j],op)&&op.value>=1&&op.value<=3)n.effects.push_back(op);}}}
+            }
+        }
+        else if(type=="OUTERLABEL"){n.outer="root/data/kag/"+a[10];if(a.size()>11)n.outerNode=flowInt(a[11]);}
+        else if(type=="SELECTER"&&a.size()>11){int count=flowInt(a[11]);for(int i=0;i<count&&i<64;++i){size_t j=12+3*size_t(i);if(j+2>=a.size())break;int to=flowInt(a[j]),route=flowInt(a[j+1]);if(to<0||route<0)continue;auto text=a[j+2];auto end=text.find("$$$",text.find("$$$")+3);auto& e=selectors[id][route];e={route,to,flowLabel(r.texts,text),end==std::string::npos?text:text.substr(end+3)};e.order=i;
+                    // A selector suffix encodes :N:flag//op//value:...:1. Keep other forms unknown.
+                    if(end!=std::string::npos){if(e.condition.empty())e.checksKnown=true;else{auto fields=splitBy(e.condition,":");int nc=fields.size()>1?flowInt(fields[1]):-1;if(nc>=0&&fields.size()==size_t(nc+3)&&fields[0].empty()&&fields.back()=="1"){e.checksKnown=true;for(int j=0;j<nc;++j){FhaFlagOp check;if(!flowFlag(fields[2+j],check)||check.op<0||check.op>5){e.checksKnown=false;break;}e.checks.push_back(check);}}}}}}
+        flow.nodes.emplace(id,std::move(n));
+    }
+    for(auto& rt:routes){auto from=flow.nodes.find(rt.from);if(from==flow.nodes.end()||!flow.nodes.count(rt.to)){++flow.invalidRoutes;continue;}FhaFlowEdge edge{rt.id,rt.to,"",""};auto si=selectors.find(rt.from);if(si!=selectors.end()){auto ei=si->second.find(rt.id);if(ei!=si->second.end()&&ei->second.target==rt.to)edge=ei->second;}
+        auto ci=sceneChecks.find(rt.from);if(ci!=sceneChecks.end()){auto ei=ci->second.find(rt.id);if(ei!=ci->second.end()&&ei->second.target==rt.to){edge.checks=ei->second.checks;edge.checksKnown=ei->second.checksKnown;edge.condition=ei->second.condition;edge.order=ei->second.order;}}
+        if(edge.label.empty())edge.label=flow.nodes.at(rt.to).label;if(edge.label.empty())edge.label="节点 "+std::to_string(rt.to)+" · "+flow.nodes.at(rt.to).type;
+        from->second.edges.push_back(std::move(edge));++flow.routes;
+    }
+    for(auto& kv:flow.nodes)std::stable_sort(kv.second.edges.begin(),kv.second.edges.end(),[](const FhaFlowEdge& a,const FhaFlowEdge& b){return (a.order<0?100000:a.order)<(b.order<0?100000:b.order);});
+    require(!flow.nodes.empty(),"FCF 没有可用节点");return true;
+    }catch(const std::exception& e){error=e.what();return false;}
+}
+std::vector<FhaQuiz> fhaLoadQuiz(FhaRuntime& r,std::string& error){std::vector<FhaQuiz> out;error.clear();try{auto it=r.files.find("scenario/iriya/ir_quiz.txt");require(it!=r.files.end(),"缺少 mge00.bin 中的问答数据");auto b=loadEntry(it->second,r.key);std::istringstream in(std::string(b.begin(),b.end()));std::string line,text,key;bool active=false;while(std::getline(in,line)){line=trimSpace(line);if(line=="#q"){active=true;text.clear();key.clear();continue;}if(!active)continue;if(line.rfind("#l ",0)==0){key=line.substr(3);continue;}if(line.rfind("#a ",0)==0){auto ans=trimSpace(line.substr(3));auto tr=r.texts.find(key);if(tr!=r.texts.end()&&!tr->second.empty())text=cleanText(tr->second);if(!text.empty()&&(ans=="true"||ans=="false"))out.push_back({text,ans=="true"});active=false;continue;}if(!line.empty()&&line[0]!='#'){if(!text.empty())text+='\n';text+=line;}}require(!out.empty(),"未找到有效问答");}catch(const std::exception& e){error=e.what();}return out;}
+
+bool fhaFlowEligible(const FhaFlowEdge& e,const FhaFlags& flags){if(!e.checksKnown)return false;for(auto& c:e.checks){auto i=flags.find(c.flag);int v=i==flags.end()?0:i->second;bool ok=false;switch(c.op){case 0:ok=v==c.value;break;case 1:ok=v!=c.value;break;case 2:ok=v<c.value;break;case 3:ok=v<=c.value;break;case 4:ok=v>c.value;break;case 5:ok=v>=c.value;break;}if(!ok)return false;}return true;}
+void fhaFlowApply(const FhaFlowNode& n,FhaFlags& flags){for(auto& op:n.effects){auto& v=flags[op.flag];int64_t value=op.value==1?int64_t(v)+op.op:op.value==2?int64_t(v)-op.op:op.op;v=int(std::clamp<int64_t>(value,std::numeric_limits<int>::min(),std::numeric_limits<int>::max()));}}
+
+int fhaAutoRoute(const FhaFlowNode& n,const FhaFlags& flags){
+    if(n.type!="SCENE"||n.edges.empty())return -1;
+    // Never automatically bypass an unknown condition or a missing route order.
+    for(auto& e:n.edges)if(!e.checksKnown||e.order<0)return -1;
+    for(size_t i=0;i<n.edges.size();++i)if(!n.edges[i].checks.empty()&&fhaFlowEligible(n.edges[i],flags))return int(i);
+    for(size_t i=0;i<n.edges.size();++i)if(n.edges[i].checks.empty())return int(i);
+    return -1;
+}
+std::string fhaAuditScripts(FhaRuntime& r){
+    std::map<std::string,size_t> commands,unsupported;size_t scripts=0,failed=0,frames=0,matched=0,fallback=0;
+    for(auto& kv:r.files){if(kv.first.rfind("root/data/kag/",0)!=0||!ends(kv.first,".ks"))continue;try{auto data=loadEntry(kv.second,r.key);FhaScene scene;parseScene(data,r.texts,scene);++scripts;frames+=scene.frames.size();matched+=scene.matched;fallback+=scene.fallback;for(auto& e:scene.unsupported)unsupported[e.first]+=e.second;std::istringstream in(std::string(data.begin(),data.end()));std::string line;while(std::getline(in,line)){line=trimSpace(line);if(!line.empty()&&line[0]=='@')++commands[parseCommand(line).name];}}catch(...){++failed;}}
+    std::ostringstream out;out<<"\n全量 KS 静态兼容检查（不代表正确执行）\n已检查 "<<scripts<<" 份；读取失败 "<<failed<<"；文本快照 "<<frames<<"；中文 "<<matched<<"；回退 "<<fallback<<"\n";
+    for(auto& kv:commands)out<<"指令 @"<<kv.first<<"："<<kv.second<<"\n";for(auto& kv:unsupported)out<<"未模拟或目标不明 "<<kv.first<<"："<<kv.second<<"\n";return out.str();
 }
