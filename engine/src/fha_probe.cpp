@@ -8,6 +8,8 @@
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <iomanip>
+#include <utility>
 
 namespace {
 using Bytes = std::vector<uint8_t>;
@@ -16,6 +18,16 @@ uint16_t le16(const uint8_t* p) { return uint16_t(p[0]) | uint16_t(p[1])<<8; }
 uint32_t le32(const uint8_t* p) { return uint32_t(p[0]) | uint32_t(p[1])<<8 | uint32_t(p[2])<<16 | uint32_t(p[3])<<24; }
 uint64_t be64(const uint8_t* p) { uint64_t n=0; for(int i=0;i<8;++i) n=(n<<8)|p[i]; return n; }
 uint32_t be32(const uint8_t* p) { return uint32_t(p[0])<<24|uint32_t(p[1])<<16|uint32_t(p[2])<<8|uint32_t(p[3]); }
+std::string describeHeader(const std::string& path) {
+    std::ifstream f(path,std::ios::binary);
+    if(!f) return "cannot open";
+    f.seekg(0,std::ios::end); auto len=f.tellg(); f.seekg(0);
+    unsigned char b[16]{}; f.read(reinterpret_cast<char*>(b),sizeof(b));
+    std::ostringstream out;
+    out<<"bytes="<<len<<", first bytes="<<std::hex<<std::setfill('0');
+    for(std::streamsize i=0;i<f.gcount();++i) out<<(i?" ":"")<<std::setw(2)<<unsigned(b[i]);
+    return out.str();
+}
 void require(bool ok,const std::string& why) { if(!ok) throw std::runtime_error(why); }
 uint64_t length(std::ifstream& f) { f.seekg(0,std::ios::end); auto n=f.tellg(); require(n>=0,"Cannot determine file length"); f.seekg(0); return uint64_t(n); }
 Bytes read(std::ifstream& f,uint64_t off,size_t n) { Bytes d(n); f.clear(); f.seekg(static_cast<std::streamoff>(off)); if(n) f.read(reinterpret_cast<char*>(d.data()),static_cast<std::streamsize>(n)); require(bool(f),"Truncated file"); return d; }
@@ -55,11 +67,47 @@ FhaArchiveInfo inspect(const std::string& path,const std::string& name,const Key
 }
 }
 bool fhaProbe(const std::string& dir,FhaProbeResult& r,std::string& error) {
-    r={}; error.clear(); try {
+    r={}; error.clear();
+    std::ostringstream report, inventory;
+    report<<"FHA resource probe v0.2 (diagnostic only)\n";
+    inventory<<"archive\tstored_bytes\traw_bytes\tpath\n";
+    size_t total=0;
+    auto finish=[&](){ r.report=report.str(); r.inventory=inventory.str(); };
+    try {
         auto key=readKey(dir+"/hollow-win64vc14-release.exe");
         const char* files[]={"boot.dat","smashboot.dat","pldep.dat","obb/pack00d.bin","obb/pack00m.bin","obb/pack01d.bin","obb/pack10d.bin","obb/pack11d.bin","obb/pack12d.bin","obb/pack13d.bin","obb/mge00.bin","obb/mge01.bin"};
-        std::ostringstream report, inventory; inventory<<"archive\tstored_bytes\traw_bytes\tpath\n"; size_t total=0, missing=0;
-        for(const auto* n:files) { std::string name=n,path=dir+"/"+n; if(!exists(path)&&name.rfind("obb/",0)==0) path=dir+"/"+name.substr(4); if(!exists(path)) { if(name=="boot.dat"||name=="smashboot.dat") throw std::runtime_error("Missing "+name); report<<"Missing: "<<name<<'\n'; ++missing; continue; } auto info=inspect(path,name,key,r.bootImage,inventory); total+=info.entries; report<<name<<": "<<info.entries<<" entries, "<<info.scenarios<<" scripts, "<<info.textTables<<" EPK, "<<info.titleLayouts<<" title layouts\n"; r.archives.push_back(info); }
-        require(!r.bootImage.empty(),"Chinese boot warning image missing"); report<<"\nFPD entries validated: "<<total<<"; optional archives missing: "<<missing<<"\nBoot PNG signature: OK\nEPK, title menu, scenario execution and audio: NOT implemented in this probe.\n"; r.report=report.str(); r.inventory=inventory.str(); return true;
-    } catch(const std::exception& e) { error=e.what(); return false; }
+        for(const auto* n:files) {
+            std::string name=n,path=dir+"/"+n;
+            const bool required=name=="boot.dat"||name=="smashboot.dat";
+            if(!exists(path)&&name.rfind("obb/",0)==0) path=dir+"/"+name.substr(4);
+            if(!exists(path)) {
+                report<<"Missing: "<<name<<(required?" (required)":" (optional)")<<'\n';
+                ++r.missingArchives;
+                if(required && error.empty()) error="Missing "+name;
+                continue;
+            }
+            // Stage each archive's output. An invalid archive must not publish
+            // partially validated entries or invalidate the other archives.
+            try {
+                Bytes image; std::ostringstream items;
+                auto info=inspect(path,name,key,image,items);
+                total+=info.entries;
+                report<<name<<": "<<info.entries<<" entries, "<<info.scenarios<<" scripts, "<<info.textTables<<" EPK, "<<info.titleLayouts<<" title layouts\n";
+                inventory<<items.str();
+                if(!image.empty()) r.bootImage=std::move(image);
+                r.archives.push_back(info);
+            } catch(const std::exception& e) {
+                ++r.skippedArchives;
+                report<<"Skipped: "<<name<<(required?" (required)":" (optional)")<<" - "<<e.what()<<"; "<<describeHeader(path)<<'\n';
+                if(required && error.empty()) error=e.what();
+            }
+        }
+        if(r.bootImage.empty()&&error.empty()) error="Chinese boot warning image missing";
+        report<<"\nFPD entries validated: "<<total<<"; archives validated: "<<r.archives.size()<<"; archives missing: "<<r.missingArchives<<"; archives skipped: "<<r.skippedArchives<<"\nBoot PNG signature: "<<(r.bootImage.empty()?"NOT validated":"OK")<<"\n";
+        if(!error.empty()) report<<"Required startup check failed: "<<error<<'\n';
+        report<<"EPK, title menu, scenario execution and audio: NOT implemented in this probe.\n";
+        finish(); return error.empty();
+    } catch(const std::exception& e) {
+        error=e.what(); report<<"Probe failed: "<<error<<'\n'; finish(); return false;
+    }
 }

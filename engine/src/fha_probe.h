@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <cstddef>
 #include <string>
 #include <vector>
 // FHA resource bootstrap diagnostic. Does not execute Windows code.
@@ -10,6 +11,7 @@ struct FhaArchiveInfo {
 };
 struct FhaProbeResult {
     std::vector<FhaArchiveInfo> archives;
+    size_t missingArchives = 0, skippedArchives = 0;
     std::vector<uint8_t> bootImage;
     std::string report;
     std::string inventory;

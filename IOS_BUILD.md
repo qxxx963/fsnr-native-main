@@ -13,3 +13,7 @@ Choose a folder with `hollow-win64vc14-release.exe`, `boot.dat`, `smashboot.dat`
 If successful, the app displays the original Chinese boot warning PNG and a diagnostic message. It does not show or implement the original game title menu. It writes `fha-probe.txt` and `fha-inventory.tsv` in Documents/fha. The inventory contains paths and sizes, not decrypted script contents. Send these two small reports for further FHA adaptation.
 
 Validated against boot.dat (17 entries), smashboot.dat (236 entries), and mge00.bin (2307 entries). EPK decoding, game-specific title, scenario flow, time loop, audio and minigames are not implemented or validated. No game binaries, assets or extracted tables are included in this source package.
+
+## v0.2: continue scanning after an invalid optional archive
+
+The probe now records missing and unsupported archives separately, including the file size and first 16 bytes of failed archives. It continues scanning after an error in optional packs (including pack13d.bin). boot.dat and smashboot.dat are still required; reports are saved even if a required archive fails. The app is a diagnostic probe, not a playable port. Keep the existing workflow and bundle identifier to reuse build caches and previously imported data. On launch select Verify existing data; there is no need to re-import unless the original data is incomplete.
