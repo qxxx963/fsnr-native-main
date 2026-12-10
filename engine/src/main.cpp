@@ -21,10 +21,13 @@ static std::string findDataDir(int argc, char** argv) {
     return "ux0:data/fsnr";                // flat: *.dat/*.bin + fsnr.keys (copied over USB / FTP)
 #endif
 #if defined(__APPLE__) && TARGET_OS_IPHONE
-    char* b = SDL_GetBasePath();
-    std::string home = b ? b : ".";
-    SDL_free(b);
-    return home + "Documents/fsnr";
+    {
+        char* b = SDL_GetBasePath();
+        std::string home = b ? b : "./";
+        SDL_free(b);
+        if (!home.empty() && home.back() != '/') home += '/';
+        return home + "Documents/fsnr";
+    }
 #endif
 #ifdef __ANDROID__
     // public folders survive an uninstall and can be filled straight from a browser / Drive download

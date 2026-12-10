@@ -41,3 +41,8 @@ The iOS workflow sets `CMAKE_MACOSX_BUNDLE=OFF` as the default for targets
 created by vendored dependencies. The actual `fsnr` application target is
 explicitly marked as a bundle in `engine/CMakeLists.txt`. This prevents
 helper executables such as `webpmux` from being treated as app bundles.
+
+## v3: iOS main.cpp compile fix
+
+Scope the iOS path lookup locally to avoid redeclaring `b` in findDataDir.
+The iOS SDK build and device launch still require validation.
