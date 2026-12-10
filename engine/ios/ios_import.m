@@ -15,7 +15,7 @@ static __strong NSString *gImportError = nil;
 static __strong FSNRImportDelegate *gImportDelegate = nil;
 
 static void FSNRSetImportError(NSString *message) {
-    gImportError = [message copy] ?: @"Unknown import error";
+    gImportError = [message copy] ?: @"未知导入错误";
     atomic_store_explicit(&gImportStatus, -2, memory_order_release);
 }
 
@@ -241,7 +241,7 @@ void fsnr_ios_begin_import(const char *destinationPath) {
 
             UIAlertController *alert =
                 [UIAlertController alertControllerWithTitle:@"导入游戏数据"
-                    message:@"请选择 FHA REMASTERED 文件夹，需包含 hollow-win64vc14-release.exe、boot.dat、smashboot.dat。将复制到 Documents/fha。此版本只验证资源，不运行剧情。"
+                    message:@"请选择《Fate/hollow ataraxia REMASTERED》Steam 游戏文件夹，需包含 hollow-win64vc14-release.exe、boot.dat、smashboot.dat。资源将复制到本应用的 fha 文件夹。此版本仅检测资源，暂不能运行剧情。"
                     preferredStyle:UIAlertControllerStyleAlert];
 
             [alert addAction:[UIAlertAction actionWithTitle:@"选择文件夹"
@@ -269,11 +269,77 @@ int fsnr_ios_import_status(void) {
 
 char *fsnr_ios_import_error(void) {
     const char *message = gImportError.UTF8String;
-    return strdup(message ? message : "Unknown import error");
+    return strdup(message ? message : "未知导入错误");
 }
 
 void fsnr_ios_pump_runloop(void) {
     @autoreleasepool {
         CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.02, true);
     }
+}
+
+
+// v0.4: share a single ZIP containing only the two generated diagnostics.
+// The C++ caller pumps SDL / CFRunLoop until the activity controller completes.
+static atomic_int gReportShareStatus = ATOMIC_VAR_INIT(0);
+static __strong NSString *gReportShareError = nil;
+
+static void FHAReportShareFail(NSString *message) {
+    gReportShareError = [message copy] ?: @"无法分享检测报告";
+    atomic_store_explicit(&gReportShareStatus, -2, memory_order_release);
+}
+
+static void FHAReportSharePresent(NSURL *url, int attempt) {
+    UIViewController *presenter = FSNRTopViewController();
+    // SDL's previous alert may still be animating out. Retry briefly on the
+    // main queue instead of presenting over a disappearing controller.
+    if (!presenter || !presenter.viewIfLoaded.window ||
+        presenter.isBeingDismissed || presenter.isBeingPresented ||
+        [presenter isKindOfClass:[UIAlertController class]]) {
+        if (attempt >= 20) { FHAReportShareFail(@"无法找到可用的应用窗口"); return; }
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15*NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            FHAReportSharePresent(url, attempt+1);
+        });
+        return;
+    }
+    UIActivityViewController *activity = [[UIActivityViewController alloc]
+        initWithActivityItems:@[url] applicationActivities:nil];
+    UIPopoverPresentationController *popover = activity.popoverPresentationController;
+    if (popover) {
+        popover.sourceView = presenter.view;
+        CGRect bounds = presenter.view.bounds;
+        popover.sourceRect = CGRectMake(CGRectGetMidX(bounds), CGRectGetMidY(bounds), 1, 1);
+        popover.permittedArrowDirections = 0;
+    }
+    activity.completionWithItemsHandler = ^(UIActivityType type, BOOL completed, NSArray *items, NSError *error) {
+        // Let the system sheet dismiss before the caller presents its SDL alert again.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4*NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (error) FHAReportShareFail(error.localizedDescription);
+            else atomic_store_explicit(&gReportShareStatus, completed ? 1 : -1, memory_order_release);
+        });
+    };
+    [presenter presentViewController:activity animated:YES completion:nil];
+}
+
+void fha_ios_begin_report_share(const char *path) {
+    @autoreleasepool {
+        NSString *filePath = path ? [NSString stringWithUTF8String:path] : nil;
+        gReportShareError = nil;
+        atomic_store_explicit(&gReportShareStatus, 0, memory_order_release);
+        if (!filePath.length || ![[NSFileManager defaultManager] isReadableFileAtPath:filePath]) {
+            FHAReportShareFail(@"找不到可导出的报告压缩包");
+            return;
+        }
+        NSURL *url = [NSURL fileURLWithPath:filePath isDirectory:NO];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35*NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            FHAReportSharePresent(url, 0);
+        });
+    }
+}
+int fha_ios_report_share_status(void) {
+    return atomic_load_explicit(&gReportShareStatus, memory_order_acquire);
+}
+char *fha_ios_report_share_error(void) {
+    const char *message = gReportShareError.UTF8String;
+    return strdup(message ? message : "未知分享错误");
 }

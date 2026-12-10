@@ -17,3 +17,13 @@ Validated against boot.dat (17 entries), smashboot.dat (236 entries), and mge00.
 ## v0.2: continue scanning after an invalid optional archive
 
 The probe now records missing and unsupported archives separately, including the file size and first 16 bytes of failed archives. It continues scanning after an error in optional packs (including pack13d.bin). boot.dat and smashboot.dat are still required; reports are saved even if a required archive fails. The app is a diagnostic probe, not a playable port. Keep the existing workflow and bundle identifier to reuse build caches and previously imported data. On launch select Verify existing data; there is no need to re-import unless the original data is incomplete.
+
+
+## v0.3 简体中文界面
+
+启动菜单、导入提示、检测结果与异常信息使用简体中文。`fha-probe.txt` 和 `fha-inventory.tsv` 采用 UTF-8（带 BOM），保留原始文件名、资源路径、格式标识和数值。iOS 系统文件选择器及系统返回的错误详情仍跟随系统语言。无需重新导入已有数据。本版未变更资源解析逻辑、应用标识、构建配置或游戏兼容性。
+
+
+## v0.4 一键导出报告
+
+检测结束后点击「一键导出报告」，会将原有的 UTF-8 中文报告 `fha-probe.txt` 和 `fha-inventory.tsv` 打包成 `FHA-检测报告.zip` 并打开 iOS 系统分享菜单。可选择存储到文件、AirDrop 等系统提供的目的地。取消分享不会删除报告，也不会重新扫描游戏。启动菜单中的「导出上次检测报告」可直接分享现有报告；必需资源检测失败或启动图片解码失败时，如报告已写入，也会提供导出按钮。压缩包仅包含两份诊断报告，不包含游戏资源或 EXE，保存在 Documents/fha 中。未修改构建配置及应用标识。iOS 分享界面仍需真机测试。
