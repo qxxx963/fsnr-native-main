@@ -121,19 +121,21 @@ elseif(VITA)
   add_executable(fsnr ${SRC} src/vita.cpp)
   set(APP fsnr)
 elseif(CMAKE_SYSTEM_NAME STREQUAL "iOS")
-  add_executable(fsnr MACOSX_BUNDLE ${SRC})
+  list(REMOVE_ITEM SRC src/main.cpp)
+  add_executable(fsnr MACOSX_BUNDLE ${SRC} src/fha_main.cpp src/fha_probe.cpp ios/ios_paths.m ios/ios_import.m)
   set(APP fsnr)
+  set_source_files_properties(ios/ios_import.m PROPERTIES COMPILE_FLAGS "-fobjc-arc")
   set_target_properties(fsnr PROPERTIES
     OUTPUT_NAME "SmashPlayer"
     MACOSX_BUNDLE TRUE
     MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/ios/Info.plist"
-    MACOSX_BUNDLE_GUI_IDENTIFIER "org.smashplayer.fsnr"
-    MACOSX_BUNDLE_BUNDLE_NAME "SmashPlayer"
+    MACOSX_BUNDLE_GUI_IDENTIFIER "org.smashplayer.fha.probe"
+    MACOSX_BUNDLE_BUNDLE_NAME "SmashPlayer FHA"
     MACOSX_BUNDLE_SHORT_VERSION_STRING "0.1.0"
     MACOSX_BUNDLE_BUNDLE_VERSION "1"
     XCODE_ATTRIBUTE_TARGETED_DEVICE_FAMILY "1,2"
     XCODE_ATTRIBUTE_IPHONEOS_DEPLOYMENT_TARGET "15.0"
-    XCODE_ATTRIBUTE_PRODUCT_BUNDLE_IDENTIFIER "org.smashplayer.fsnr"
+    XCODE_ATTRIBUTE_PRODUCT_BUNDLE_IDENTIFIER "org.smashplayer.fha.probe"
     XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED "NO"
     XCODE_ATTRIBUTE_CODE_SIGNING_REQUIRED "NO"
   )
@@ -166,6 +168,9 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL "iOS")
     SDL2::SDL2main
     SDL2::SDL2-static
     "-framework OpenGLES"
+    "-framework Foundation"
+    "-framework UIKit"
+    "-framework UniformTypeIdentifiers"
     "-framework ImageIO"
     "-framework MobileCoreServices"
   )

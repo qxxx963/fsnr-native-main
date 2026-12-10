@@ -12,6 +12,14 @@
 #include <SDL_ttf.h>
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
+#if TARGET_OS_IPHONE
+#include <cstdlib>
+extern "C" char* fsnr_ios_documents_path(void);
+extern "C" void fsnr_ios_begin_import(const char* destinationPath);
+extern "C" int fsnr_ios_import_status(void);
+extern "C" char* fsnr_ios_import_error(void);
+extern "C" void fsnr_ios_pump_runloop(void);
+#endif
 #endif
 
 static std::string findDataDir(int argc, char** argv) {
@@ -22,11 +30,23 @@ static std::string findDataDir(int argc, char** argv) {
 #endif
 #if defined(__APPLE__) && TARGET_OS_IPHONE
     {
-        char* b = SDL_GetBasePath();
-        std::string home = b ? b : "./";
-        SDL_free(b);
-        if (!home.empty() && home.back() != '/') home += '/';
-        return home + "Documents/fsnr";
+        // The app bundle and data sandbox need not share a parent on iOS.
+        char* nativePath = fsnr_ios_documents_path();
+        std::string docs = nativePath ? nativePath : "";
+        std::free(nativePath);
+        if (docs.empty()) return "";
+        if (docs.back() != '/') docs += '/';
+        std::string gameDir = docs + "fsnr";
+        mkdir(gameDir.c_str(), 0755);
+        auto hasData = [](const std::string& d) {
+            return access((d + "/fsnr.keys").c_str(), R_OK) == 0 &&
+                (access((d + "/boot.dat").c_str(), R_OK) == 0 ||
+                 access((d + "/vita.pak").c_str(), R_OK) == 0);
+        };
+        if (hasData(gameDir)) return gameDir;
+        // Files.app opens Documents directly; also accept a flat import.
+        if (hasData(docs)) return docs;
+        return gameDir;
     }
 #endif
 #ifdef __ANDROID__
@@ -85,6 +105,9 @@ int main(int argc, char** argv) {
     SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
     SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
     std::string data = findDataDir(argc, argv);
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    if (data.empty()) { fatal("Cannot locate the iOS Documents directory."); return 1; }
+#endif
     while (!data.empty() && (data.back() == '/' || data.back() == '\\')) data.pop_back();
     LOGI("data dir: %s", data.c_str());
     {   // debugging on a device: <data>/fsnr-debug.env holds KEY=VALUE test settings (e.g. FSNR_SAVES to keep real saves untouched)
@@ -104,14 +127,65 @@ int main(int argc, char** argv) {
         }
     }
 
+#ifdef __vita__
+    vitaLogMemory("start");
+#endif
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    // The native iOS picker needs SDL's UIWindow/root view controller to exist.
+    // Initialize graphics before asking the user to import game data.
+    bool gfxOk = false;
+    const int kTries = 40;
+    for (int tries = 0; tries < kTries && !gfxOk; tries++) {
+        gfxOk = g_gfx.init();
+        if (!gfxOk) {
+            LOGE("graphics init failed (try %d), retrying", tries + 1);
+            g_gfx.shutdown();
+            SDL_PumpEvents();
+            SDL_Delay(500);
+        }
+    }
+    if (!gfxOk) { fatal("graphics init failed"); return 1; }
+
+    std::string keyPath = data + "/fsnr.keys";
+    const bool hasPayload =
+        access((data + "/boot.dat").c_str(), R_OK) == 0 ||
+        access((data + "/vita.pak").c_str(), R_OK) == 0;
+
+    if (!g_keys.load(keyPath) || !hasPayload) {
+        fsnr_ios_begin_import(data.c_str());
+        int importStatus = 0;
+        while ((importStatus = fsnr_ios_import_status()) == 0) {
+            SDL_PumpEvents();
+            fsnr_ios_pump_runloop();
+            SDL_Delay(16);
+        }
+        if (importStatus == -1) {
+            LOGI("game data import cancelled by user");
+            return 0;
+        }
+        if (importStatus != 1) {
+            char* detail = fsnr_ios_import_error();
+            std::string message = "Game data import failed.";
+            if (detail && detail[0]) message += "\n" + std::string(detail);
+            std::free(detail);
+            fatal(message);
+            return 1;
+        }
+    }
+
+    if (!g_keys.load(keyPath)) {
+        fatal("The imported fsnr.keys is invalid. Generate it with tools/genkeys.py and import the folder again.");
+        return 1;
+    }
+#else
     std::string keyPath = data + "/fsnr.keys";
     if (!g_keys.load(keyPath)) {
         fatal("Missing/invalid " + keyPath + "\nGenerate it on your PC with:\n  python3 tools/genkeys.py <Fate stay night install dir>\nand copy it next to the game data.");
         return 1;
     }
-#ifdef __vita__
-    vitaLogMemory("start");
 #endif
+
+#if !defined(__APPLE__) || !TARGET_OS_IPHONE
     bool gfxOk = false;
 #ifdef __vita__
     const int kTries = 1;                                  // no surface to wait for; vitaGL can only be initialised once
@@ -129,6 +203,7 @@ int main(int argc, char** argv) {
     if (gfxOk) vitaLogMemory("gfx ok");
 #endif
     if (!gfxOk) { fatal("graphics init failed"); return 1; }
+#endif
     if (!g_vfs.mount(data)) {
         fatal("Game data not found in " + data + "\nCopy boot.dat, smashboot.dat, pldep.dat and the obb/ folder from your Fate/stay night REMASTERED installation.");
         return 1;

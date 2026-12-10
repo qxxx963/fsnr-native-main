@@ -1,4 +1,4 @@
-name: iOS build v5
+name: FHA iOS FPD probe v0.1
 
 on:
   workflow_dispatch:
@@ -124,7 +124,7 @@ jobs:
         run: |
           set -euo pipefail
           JOBS="$(sysctl -n hw.logicalcpu)"
-          echo "v5: Building fsnr only, with $JOBS jobs (WebP archive workaround)"
+          echo "FHA probe: Building fsnr target, with $JOBS jobs (WebP archive workaround)"
           # Remove any previously packaged bundle so an old app cannot be uploaded.
           find build-ios -type d -name 'SmashPlayer.app' -prune -exec rm -rf {} +
           cmake --build build-ios --config Release --target fsnr --parallel "$JOBS"
@@ -155,14 +155,14 @@ jobs:
           /usr/bin/plutil -lint "$APP_PATH/Info.plist"
           mkdir -p dist/Payload
           cp -R "$APP_PATH" dist/Payload/
-          (cd dist && /usr/bin/zip -qry SmashPlayer-unsigned.ipa Payload)
+          (cd dist && /usr/bin/zip -qry SmashPlayer-FHA-probe-unsigned.ipa Payload)
           rm -rf dist/Payload
-          ls -lh dist/SmashPlayer-unsigned.ipa
+          ls -lh dist/SmashPlayer-FHA-probe-unsigned.ipa
 
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
         with:
-          name: SmashPlayer-unsigned-IPA
-          path: dist/SmashPlayer-unsigned.ipa
+          name: SmashPlayer-FHA-probe-unsigned-IPA
+          path: dist/SmashPlayer-FHA-probe-unsigned.ipa
           if-no-files-found: error
           retention-days: 14
