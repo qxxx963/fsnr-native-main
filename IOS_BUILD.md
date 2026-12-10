@@ -75,3 +75,11 @@ The workflow is named `iOS build v5` and retains the v4 cache steps.
 Update both `engine/CMakeLists.txt` and `.github/workflows/ios-build.yml` in
 the existing repository, commit, and start the workflow from the new commit.
 Do not rerun an old workflow run, which uses its original commit.
+
+
+## v6 linker fix
+
+The iOS target explicitly links ImageIO and MobileCoreServices because the
+SDL2_image ImageIO backend references CGImageSource* and legacy UTType
+symbols. The Xcode PRODUCT_BUNDLE_IDENTIFIER is also set to match the app
+Info.plist identifier.

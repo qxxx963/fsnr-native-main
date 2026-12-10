@@ -133,6 +133,7 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL "iOS")
     MACOSX_BUNDLE_BUNDLE_VERSION "1"
     XCODE_ATTRIBUTE_TARGETED_DEVICE_FAMILY "1,2"
     XCODE_ATTRIBUTE_IPHONEOS_DEPLOYMENT_TARGET "15.0"
+    XCODE_ATTRIBUTE_PRODUCT_BUNDLE_IDENTIFIER "org.smashplayer.fsnr"
     XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED "NO"
     XCODE_ATTRIBUTE_CODE_SIGNING_REQUIRED "NO"
   )
@@ -159,7 +160,15 @@ elseif(VITA)
     VERSION ${VITA_VERSION} NAME ${VITA_APP_NAME}
     FILE ${CMAKE_CURRENT_SOURCE_DIR}/vita/sce_sys sce_sys)
 elseif(CMAKE_SYSTEM_NAME STREQUAL "iOS")
-  target_link_libraries(${APP} PRIVATE SDL2::SDL2main SDL2::SDL2-static "-framework OpenGLES")
+  # SDL2_image's iOS ImageIO backend references CGImageSource* and legacy
+  # UTType symbols. Link the owning Apple frameworks explicitly.
+  target_link_libraries(${APP} PRIVATE
+    SDL2::SDL2main
+    SDL2::SDL2-static
+    "-framework OpenGLES"
+    "-framework ImageIO"
+    "-framework MobileCoreServices"
+  )
 else()
   target_link_libraries(${APP} PRIVATE SDL2::SDL2main SDL2::SDL2-static GLESv2)
 endif()
