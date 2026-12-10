@@ -33,3 +33,11 @@ compatibility is a separate reverse-engineering task.
 
 This is an unverified first-pass port. GitHub Actions is the first real iOS
 SDK build check; compiler/linker errors will need to be fixed from the run log.
+
+
+## Follow-up fix for libwebp CMake configure error
+
+The iOS workflow sets `CMAKE_MACOSX_BUNDLE=OFF` as the default for targets
+created by vendored dependencies. The actual `fsnr` application target is
+explicitly marked as a bundle in `engine/CMakeLists.txt`. This prevents
+helper executables such as `webpmux` from being treated as app bundles.

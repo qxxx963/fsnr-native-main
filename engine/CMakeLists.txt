@@ -12,6 +12,11 @@ endif()
 
 set(TP ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
 if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+  # iOS needs the main target to be an app bundle, but vendored command-line
+  # tools (for example libwebp's webpmux) must remain ordinary executables.
+  # Set the default OFF before adding third-party subdirectories; fsnr is
+  # explicitly marked MACOSX_BUNDLE below.
+  set(CMAKE_MACOSX_BUNDLE OFF)
   set(SDL_OPENGL OFF CACHE BOOL "" FORCE)
   set(SDL_OPENGLES ON CACHE BOOL "" FORCE)
 endif()
