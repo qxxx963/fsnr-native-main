@@ -27,3 +27,7 @@ The probe now records missing and unsupported archives separately, including the
 ## v0.4 一键导出报告
 
 检测结束后点击「一键导出报告」，会将原有的 UTF-8 中文报告 `fha-probe.txt` 和 `fha-inventory.tsv` 打包成 `FHA-检测报告.zip` 并打开 iOS 系统分享菜单。可选择存储到文件、AirDrop 等系统提供的目的地。取消分享不会删除报告，也不会重新扫描游戏。启动菜单中的「导出上次检测报告」可直接分享现有报告；必需资源检测失败或启动图片解码失败时，如报告已写入，也会提供导出按钮。压缩包仅包含两份诊断报告，不包含游戏资源或 EXE，保存在 Documents/fha 中。未修改构建配置及应用标识。iOS 分享界面仍需真机测试。
+
+## v0.5 标题布局结构诊断
+
+完整索引包含所有验证通过的 FPD 条目。检测报告追加标题 GUTB、开头 FCF、相关 KS、KAG 配置及部分 EPK 的结构元数据；不导出游戏文本、图片或 EXE 内容，不执行脚本。仍使用原有两份报告及一键导出功能。未修改 CMake、工作流或 Bundle ID。

@@ -89,8 +89,8 @@ int main(int,char**) {
     auto tex=g_gfx.fromMemory(r.bootImage.data(),r.bootImage.size());
     if(!tex){reportDialog(dir,"FPD 资源检测通过，但图片解码失败。\n检测报告已保存，可一键导出。",SDL_MESSAGEBOX_ERROR);return 1;}
     g_gfx.beginFrame();g_gfx.clear(0,0,0,1);float sc=std::min(float(Gfx::W)/tex->w,float(Gfx::H)/tex->h);float w=tex->w*sc,h=tex->h*sc;g_gfx.draw(*tex,(Gfx::W-w)/2,(Gfx::H-h)/2,w,h);g_gfx.present();
-    std::string summary="FHA 资源检测 v0.4：\n通过："+std::to_string(r.archives.size())+" 个资源包；跳过："+std::to_string(r.skippedArchives)+" 个；缺失："+std::to_string(r.missingArchives)+" 个。\n";
-    summary+="检测报告已保存。点击“一键导出报告”，可将两份报告打包分享。\n显示的图片为原版启动警告，并非标题菜单。目前尚未实现 EPK 文本和剧情运行。";
+    std::string summary="FHA 资源检测 v0.5：\n通过："+std::to_string(r.archives.size())+" 个资源包；跳过："+std::to_string(r.skippedArchives)+" 个；缺失："+std::to_string(r.missingArchives)+" 个。\n";
+    summary+="已生成完整资源索引和标题布局结构诊断。点击“一键导出报告”，可将两份报告打包分享。\n显示的图片为原版启动警告，并非标题菜单。目前尚未实现 EPK 文本和剧情运行。";
     reportDialog(dir,summary,r.skippedArchives?SDL_MESSAGEBOX_WARNING:SDL_MESSAGEBOX_INFORMATION);
     bool quit=false;while(!quit){SDL_Event e;while(SDL_PollEvent(&e)){if(e.type==SDL_QUIT)quit=true;}SDL_Delay(30);}tex.reset();g_gfx.shutdown();SDL_Quit();return 0;
 }

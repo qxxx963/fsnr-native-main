@@ -56,11 +56,65 @@ Bytes inflateBounded(const Bytes& src,size_t limit) {
     for(;;) { z.next_out=buf.data(); z.avail_out=buf.size(); int r=inflate(&z,Z_NO_FLUSH); size_t n=buf.size()-z.avail_out; require(out.size()<=limit&&n<=limit-out.size(),"解压后数据超出大小限制"); out.insert(out.end(),buf.begin(),buf.begin()+n); if(r==Z_STREAM_END) break; require(r==Z_OK&&n+z.avail_in>0,"压缩数据块无效"); } return out;
 }
 bool ends(const std::string& s,const std::string& suffix) { return s.size()>=suffix.size()&&s.compare(s.size()-suffix.size(),suffix.size(),suffix)==0; }
-FhaArchiveInfo inspect(const std::string& path,const std::string& name,const Key& key,Bytes& png,std::ostream& inventory) {
+// Only structural metadata is exported, never decoded game contents.
+std::string hexPrefix(const Bytes& d,size_t limit) {
+    std::ostringstream o; o<<std::hex<<std::setfill('0');
+    for(size_t i=0;i<std::min(limit,d.size());++i) o<<(i?" ":"")<<std::setw(2)<<unsigned(d[i]);
+    return o.str();
+}
+bool isSample(const std::string& nm) {
+    return ends(nm,"/title_h.gutb") || ends(nm,"/subtitle_h.gutb") ||
+           ends(nm,"/00_but_b_title.gutb") || ends(nm,"/title.gutb") ||
+           ends(nm,"/真・冒頭.fcf") || nm.find("/真・冒頭-")!=std::string::npos ||
+           nm.find("/KAG")!=std::string::npos ||
+           nm==".smash/locale/ck/epk/smashsysteminternalstring.epk";
+}
+void sampleInfo(std::ostream& diagnostics,const std::string& nm,const Bytes& d) {
+    diagnostics<<"  "<<nm<<"：解包长度="<<d.size();
+    if(ends(nm,".gutb")) {
+        bool gut=d.size()>=32&&(!memcmp(d.data(),"GUTL",4)||!memcmp(d.data(),"GUTC",4));
+        diagnostics<<"；布局格式="<<(gut?std::string(d.begin(),d.begin()+4):"未知");
+        if(gut) {
+            diagnostics<<"；头部长度字段="<<le32(d.data()+4)
+                       <<"；长度字段校验="<<(le32(d.data()+4)==d.size()?"通过":"不一致")
+                       <<"；头部字段（小端，含义待定）=";
+            for(size_t i=8;i<32;i+=4) diagnostics<<(i==8?"":"/")<<le32(d.data()+i);
+        }
+        diagnostics<<"；前32字节="<<hexPrefix(d,32);
+        // Count known layout field names without exporting arbitrary strings.
+        const char* fields[]={"ImageAssets","ImageAssetList","ImageAssetLabel","ImageNode","FilePath","TextNode","ActionParam","ResolutionWidth","ResolutionHeight","ComponentNode","TimeLine","Children","Position","Size","ButtonNode","IsHitInput"};
+        diagnostics<<"；已知字段=";
+        for(const char* field:fields) if(std::search(d.begin(),d.end(),field,field+strlen(field))!=d.end()) diagnostics<<field<<' ';
+    } else if(ends(nm,".epk")) {
+        if(d.size()>=48) diagnostics<<"；EPK 尾部长度字段（大端，待验证）="<<be32(d.data()+d.size()-32)<<"；加密区长度="<<d.size()-48;
+    } else {
+        diagnostics<<"；UTF-8 BOM="<<(d.size()>=3&&d[0]==0xef&&d[1]==0xbb&&d[2]==0xbf?"有":"无");
+        size_t start=0; if(d.size()>=3&&d[0]==0xef&&d[1]==0xbb&&d[2]==0xbf)start=3;
+        while(start<d.size()&&(d[start]==' '||d[start]=='\t'||d[start]=='\r'||d[start]=='\n'))++start;
+        bool json=start<d.size()&&(d[start]=='{'||d[start]=='[');
+        diagnostics<<"；JSON 起始特征="<<(json?"有":"无");
+        if(ends(nm,".ks")) {
+            size_t tags=0,labels=0; bool line=true;
+            for(auto c:d){if(line&&c=='@')++tags;if(line&&c=='*')++labels;line=c=='\n';}
+            diagnostics<<"；@ 指令行="<<tags<<"；* 标签行="<<labels;
+        }
+    }
+    diagnostics<<'\n';
+}
+FhaArchiveInfo inspect(const std::string& path,const std::string& name,const Key& key,Bytes& png,std::ostream& inventory,std::ostream& diagnostics) {
     std::ifstream f(path,std::ios::binary); require(bool(f),"无法打开："+name); uint64_t len=length(f); require(len>=56,"FPD 文件不完整："+name); auto h=read(f,0,56); require(!memcmp(h.data(),"FPD\0",4),"不是 FPD 格式："+name); uint32_t ver=be32(h.data()+4); uint64_t n=be64(h.data()+8), base=be64(h.data()+16); require((ver==1||ver==2)&&base>=56&&base<=len&&base-56<=64*1024*1024&&n<=(base-56)/32,"FPD 索引无效："+name);
     auto idx=read(f,56,size_t(base-56)); scramble(idx,key); Bytes names(idx.begin()+size_t(n*32),idx.end()); if(ver==2) names=inflateBounded(names,128*1024*1024);
     FhaArchiveInfo info{name,size_t(n),0,0,0};
-    for(uint64_t i=0;i<n;++i) { auto p=idx.data()+i*32; auto no=be64(p), off=be64(p+8), size=be64(p+16), raw=be64(p+24); require(no<names.size()&&off<=len-base&&size<=len-base-off,"FPD 条目无效："+name); auto s=names.begin()+size_t(no), e=std::find(s,names.end(),0); require(e!=names.end(),"FPD 资源名称无效："+name); std::string nm(s,e); if(ends(nm,".ks")||ends(nm,".fcf")||ends(nm,".epk")||ends(nm,".gut")||ends(nm,".gutb")||nm.find("KAG")!=std::string::npos) inventory<<name<<"\t"<<size<<"\t"<<raw<<"\t"<<nm<<"\n"; if(ends(nm,".ks")||ends(nm,".fcf")) ++info.scenarios; if(ends(nm,".epk")) ++info.textTables; if(nm.find("title")!=std::string::npos&&(ends(nm,".gut")||ends(nm,".gutb"))) ++info.titleLayouts;
+    size_t samples=0;
+    for(uint64_t i=0;i<n;++i) { auto p=idx.data()+i*32; auto no=be64(p), off=be64(p+8), size=be64(p+16), raw=be64(p+24); require(no<names.size()&&off<=len-base&&size<=len-base-off,"FPD 条目无效："+name); auto s=names.begin()+size_t(no), e=std::find(s,names.end(),0); require(e!=names.end(),"FPD 资源名称无效："+name); std::string nm(s,e); inventory<<name<<"\t"<<size<<"\t"<<raw<<"\t"<<nm<<"\n"; if(ends(nm,".ks")||ends(nm,".fcf")) ++info.scenarios; if(ends(nm,".epk")) ++info.textTables; if(nm.find("title")!=std::string::npos&&(ends(nm,".gut")||ends(nm,".gutb"))) ++info.titleLayouts;
+        if(isSample(nm)&&size&&samples<48&&size<=4*1024*1024&&raw<=4*1024*1024) {
+            ++samples;
+            try {
+                auto d=read(f,base+off,size_t(size)); scramble(d,key);
+                if(raw){ d=inflateBounded(d,size_t(raw)); require(d.size()==raw,"样本解压长度不匹配"); }
+                sampleInfo(diagnostics,nm,d);
+            }catch(const std::exception& e){ diagnostics<<"  "<<nm<<"：样本读取失败："<<e.what()<<'\n'; }
+        }
         if(nm=="root/data/bootlogo/attention_ck.png"&&name=="boot.dat") { require(size<=64*1024*1024&&raw<=64*1024*1024,"启动图片过大"); png=read(f,base+off,size_t(size)); scramble(png,key); if(raw) {png=inflateBounded(png,size_t(raw)); require(png.size()==raw,"启动图片长度无效");} const uint8_t sig[]={137,80,78,71,13,10,26,10}; require(png.size()>=8&&!memcmp(png.data(),sig,8),"启动 PNG 图片校验失败"); }
     }
     return info;
@@ -68,8 +122,8 @@ FhaArchiveInfo inspect(const std::string& path,const std::string& name,const Key
 }
 bool fhaProbe(const std::string& dir,FhaProbeResult& r,std::string& error) {
     r={}; error.clear();
-    std::ostringstream report, inventory;
-    report<<"FHA 资源检测报告 v0.4（仅用于诊断）\n";
+    std::ostringstream report, inventory, diagnostics;
+    report<<"FHA 资源检测报告 v0.5（仅用于诊断）\n";
     inventory<<"资源包\t存储大小（字节）\t原始大小字段（字节）\t资源原始路径\n";
     size_t total=0;
     auto finish=[&](){ r.report=report.str(); r.inventory=inventory.str(); };
@@ -89,11 +143,12 @@ bool fhaProbe(const std::string& dir,FhaProbeResult& r,std::string& error) {
             // Stage each archive's output. An invalid archive must not publish
             // partially validated entries or invalidate the other archives.
             try {
-                Bytes image; std::ostringstream items;
-                auto info=inspect(path,name,key,image,items);
+                Bytes image; std::ostringstream items, samples;
+                auto info=inspect(path,name,key,image,items,samples);
                 total+=info.entries;
                 report<<name<<": "<<info.entries<<" 个条目，"<<info.scenarios<<" 个剧本，"<<info.textTables<<" 个 EPK 文本表，"<<info.titleLayouts<<" 个标题布局\n";
                 inventory<<items.str();
+                if(!samples.str().empty()) diagnostics<<"资源包："<<name<<'\n'<<samples.str();
                 if(!image.empty()) r.bootImage=std::move(image);
                 r.archives.push_back(info);
             } catch(const std::exception& e) {
@@ -105,7 +160,8 @@ bool fhaProbe(const std::string& dir,FhaProbeResult& r,std::string& error) {
         if(r.bootImage.empty()&&error.empty()) error="缺少简体中文启动警告图片";
         report<<"\n通过验证的 FPD 条目总数："<<total<<"；通过的资源包："<<r.archives.size()<<"；缺失的资源包："<<r.missingArchives<<"；跳过的资源包："<<r.skippedArchives<<"\n启动图片 PNG 文件头校验："<<(r.bootImage.empty()?"未通过":"通过")<<"\n";
         if(!error.empty()) report<<"必需启动资源检测失败："<<error<<'\n';
-        report<<"EPK 文本、标题菜单、剧情执行及音频：本检测版尚未实现。\n";
+        report<<"\n标题及剧本结构诊断（不包含游戏文本或图片）：\n"<<diagnostics.str();
+        report<<"\n完整资源索引已包含所有通过验证的 FPD 条目。\nEPK 文本、标题菜单、剧情执行及音频：本检测版尚未实现。\n";
         finish(); return error.empty();
     } catch(const std::exception& e) {
         error=e.what(); report<<"资源检测失败："<<error<<'\n'; finish(); return false;
