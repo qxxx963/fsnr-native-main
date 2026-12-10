@@ -1,0 +1,65 @@
+name: iOS build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+permissions:
+  contents: read
+
+jobs:
+  build-ios:
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install CMake
+        run: brew install cmake
+
+      - name: Show Apple toolchain
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          cmake --version
+
+      - name: Fetch pinned SDL dependencies
+        run: bash tools/fetch_deps.sh
+
+      - name: Configure iOS device build
+        run: |
+          cmake -S engine -B build-ios -G Xcode \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
+            -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED=NO \
+            -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_REQUIRED=NO
+
+      - name: Build
+        run: cmake --build build-ios --config Release --parallel 3
+
+      - name: Package unsigned IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP_PATH="$(find build-ios -type d -name 'SmashPlayer.app' -print -quit)"
+          if [[ -z "$APP_PATH" ]]; then
+            echo "SmashPlayer.app not found; build output:"
+            find build-ios -maxdepth 5 -print | head -300
+            exit 1
+          fi
+          mkdir -p dist/Payload
+          cp -R "$APP_PATH" dist/Payload/
+          (cd dist && /usr/bin/zip -qry SmashPlayer-unsigned.ipa Payload)
+          rm -rf dist/Payload
+          ls -lh dist/SmashPlayer-unsigned.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SmashPlayer-unsigned-IPA
+          path: dist/SmashPlayer-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 14

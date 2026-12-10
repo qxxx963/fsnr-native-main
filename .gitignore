@@ -1,0 +1,21 @@
+# never commit game data, derived keys or extracted assets
+*.keys
+extract/
+text/
+testdata/
+work/
+# local toolchains / caches
+dl/
+.venv/
+.wine/
+build-*/
+engine/third_party
+android/.gradle/
+android/app/.cxx/
+android/app/build/
+android/build/
+android/local.properties
+__pycache__/
+engine/src/ach_icons.inc
+.toolchains/
+dist/
