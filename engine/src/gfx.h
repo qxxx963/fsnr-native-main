@@ -59,7 +59,8 @@ public:
 
     // ---- drawing ----
     void beginFrame();                                    // binds the logical frame
-    void present();                                       // letterbox + swap
+    void present(bool diagnose = false);                  // letterbox + swap
+    const std::string& displayReport() const { return displayReport_; }
     void setTarget(const TexPtr& t);                      // nullptr = logical frame
     void clear(float r, float g, float b, float a);
     void fillRect(float x, float y, float w, float h, SDL_Color c);
@@ -91,6 +92,7 @@ private:
     std::unordered_map<std::string, TexPtr> cache;
     std::vector<std::string> order;
     TexPtr frame, blurTmp;
+    std::string displayReport_;
     const Tex* curTarget = nullptr;
     int tw = W, th = H;                                   // current target size
     struct Prog { GLuint p = 0; GLint aPos = -1, aUv = -1, uColor = -1, uT0 = -1, uT1 = -1, uM = -1, uOff = -1, uAmt = -1, uThr = -1, uVague = -1, uFlip1 = -1, uDir = -1; };

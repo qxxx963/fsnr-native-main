@@ -4,6 +4,11 @@
 #include <SDL_image.h>
 #include <algorithm>
 #include <cmath>
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+#include <SDL_syswm.h>
+#include <sstream>
+#include <iomanip>
+#endif
 Gfx g_gfx;
 
 Tex::~Tex() {
@@ -117,6 +122,15 @@ bool Gfx::init() {
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
     SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    // The drawable is owned by SDL's UIKit view. Use a single-sample RGBA8
+    // framebuffer so its color renderbuffer is directly presentable.
+    SDL_GL_SetAttribute(SDL_GL_ALPHA_SIZE, 8);
+    SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 0);
+    SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 0);
+    SDL_GL_SetAttribute(SDL_GL_MULTISAMPLEBUFFERS, 0);
+    SDL_GL_SetAttribute(SDL_GL_MULTISAMPLESAMPLES, 0);
+#endif
     SDL_GL_SetAttribute(SDL_GL_RED_SIZE, 8); SDL_GL_SetAttribute(SDL_GL_GREEN_SIZE, 8); SDL_GL_SetAttribute(SDL_GL_BLUE_SIZE, 8);
     SDL_SetHint(SDL_HINT_OPENGL_ES_DRIVER, "1");
     Uint32 flags = SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI;
@@ -285,11 +299,21 @@ TexPtr Gfx::makeTarget(int w, int h) {
     glGenTextures(1, &t->id); glBindTexture(GL_TEXTURE_2D, t->id);
     texParams();
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, t->pw, t->ph, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    GLint previousFbo = 0;
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &previousFbo);
+#endif
     glGenFramebuffers(1, &t->fbo); glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t->id, 0);
-    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) LOGE("FBO incomplete %dx%d", w, h);
+    const bool complete = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+    if (!complete) LOGE("FBO incomplete %dx%d", w, h);
     t->w = w; t->h = h; t->flipV = true;
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(previousFbo));
+    if (!complete) return nullptr;
+#else
     glBindFramebuffer(GL_FRAMEBUFFER, curTarget ? curTarget->fbo : 0);
+#endif
     return t;
 }
 
@@ -311,7 +335,16 @@ void Gfx::clip(const SDL_Rect* r) {
     glScissor(x0, y0, x1 - x0, y1 - y0);
 }
 
-void Gfx::beginFrame() { setTarget(nullptr); clear(0, 0, 0, 1); }
+void Gfx::beginFrame() {
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    // UIKit dialogs / app lifecycle can disturb the current GL context.
+    if (SDL_GL_GetCurrentContext() != ctx && SDL_GL_MakeCurrent(win, ctx) != 0)
+        LOGE("iOS GL context: %s", SDL_GetError());
+    glDisable(GL_SCISSOR_TEST);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+#endif
+    setTarget(nullptr); clear(0, 0, 0, 1);
+}
 
 void Gfx::clear(float r, float g, float b, float a) {
     glClearColor(r, g, b, a); glClear(GL_COLOR_BUFFER_BIT);
@@ -324,21 +357,112 @@ void Gfx::letterbox(int& x, int& y, int& w, int& h) const {
     x = (dw - w) / 2; y = (dh - h) / 2;
 }
 
-void Gfx::present() {
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+// Query SDL for the *current* drawable IDs rather than assuming framebuffer 0.
+// UIKit can recreate the drawable on resize / orientation or foregrounding.
+static bool iosDrawable(SDL_Window* win, GLuint& fbo, GLuint& color) {
+    SDL_SysWMinfo info{};
+    SDL_VERSION(&info.version);
+    if (!SDL_GetWindowWMInfo(win, &info) || info.subsystem != SDL_SYSWM_UIKIT)
+        return false;
+    fbo = info.info.uikit.framebuffer;
+    color = info.info.uikit.colorbuffer;
+    return fbo != 0 && color != 0;
+}
+static std::string glErrors() {
+    std::ostringstream out;
+    bool any = false;
+    for (int i=0; i<8; ++i) {
+        GLenum e = glGetError();
+        if (e == GL_NO_ERROR) break;
+        if (any) out << ',';
+        out << "0x" << std::hex << e;
+        any = true;
+    }
+    return any ? out.str() : "无";
+}
+// Sample only when explicitly requested, before the drawable is presented.
+// Multiple pixels help distinguish an all-black render from failed display.
+static std::string frameSamples(int x, int y, int w, int h) {
+    if (w <= 0 || h <= 0) return "无有效尺寸";
+    std::ostringstream out;
+    const int points[][2] = {{1,1},{3,1},{2,2},{1,3},{3,3}};
+    for (const auto& p : points) {
+        unsigned char rgba[4] = {};
+        glReadPixels(x+w*p[0]/4, y+h*p[1]/4, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+        out << '(' << int(rgba[0]) << ',' << int(rgba[1]) << ',' << int(rgba[2]) << ',' << int(rgba[3]) << ") ";
+    }
+    out << "读取错误=" << glErrors();
+    return out.str();
+}
+#endif
+
+void Gfx::present(bool diagnose) {
 #ifndef __vita__
     SDL_GL_GetDrawableSize(win, &drawableW, &drawableH);
 #endif
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    if (SDL_GL_GetCurrentContext() != ctx && SDL_GL_MakeCurrent(win, ctx) != 0) {
+        displayReport_ = std::string("iOS 图形：无法恢复 GL 上下文：") + SDL_GetError();
+        return;
+    }
+    GLuint screenFbo = 0, screenColor = 0;
+    if (!iosDrawable(win, screenFbo, screenColor) || drawableW <= 0 || drawableH <= 0) {
+        displayReport_ = "iOS 图形：SDL 未提供有效的 UIKit 屏幕缓冲或尺寸。";
+        return;
+    }
+    std::ostringstream detail;
+    if (diagnose) {
+        detail << "iOS 图形诊断 v0.12：屏幕=" << drawableW << 'x' << drawableH
+               << "；屏幕 FBO=" << screenFbo << "；颜色缓冲=" << screenColor
+               << "；离屏 FBO=" << frame->fbo << "；绘制错误=" << glErrors();
+        glBindFramebuffer(GL_FRAMEBUFFER, frame->fbo);
+        GLenum offStatus = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+        detail << "；离屏状态=0x" << std::hex << offStatus << std::dec;
+        if (offStatus == GL_FRAMEBUFFER_COMPLETE)
+            detail << "；离屏采样=" << frameSamples(0,0,frame->pw,frame->ph);
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, screenFbo);
+    glBindRenderbuffer(GL_RENDERBUFFER, screenColor);
+    GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    if (status != GL_FRAMEBUFFER_COMPLETE) {
+        detail << "；屏幕 FBO 不完整：0x" << std::hex << status << "；错误=" << glErrors();
+        displayReport_ = detail.str();
+        return;
+    }
+    glDisable(GL_SCISSOR_TEST);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+#else
+    (void)diagnose;
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
+#endif
+    if (drawableW <= 0 || drawableH <= 0) return;
     glViewport(0, 0, drawableW, drawableH);
     glClearColor(0, 0, 0, 1); glClear(GL_COLOR_BUFFER_BIT);
     int x, y, w, h; letterbox(x, y, w, h);
     glViewport(x, y, w, h);
     tw = W; th = H; curTarget = nullptr;
     drawEx(*frame, nullptr, SDL_FRect{0, 0, (float)W, (float)H}, Rgba{}, Blend::None);
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    if (diagnose) {
+        detail << "；屏幕状态=0x" << std::hex << status << std::dec
+               << "；合成错误=" << glErrors()
+               << "；屏幕采样=" << frameSamples(x,y,w,h);
+    }
+    // SDL2 requires both of these bound at SwapWindow time on iOS.
+    glBindFramebuffer(GL_FRAMEBUFFER, screenFbo);
+    glBindRenderbuffer(GL_RENDERBUFFER, screenColor);
+#endif
 #ifdef __vita__
     vglSwapBuffers(GL_FALSE);
 #else
     SDL_GL_SwapWindow(win);
+#endif
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    if (diagnose) {
+        detail << "；交换后 GL 错误=" << glErrors();
+        displayReport_ = detail.str();
+    }
 #endif
 }
 
@@ -400,6 +524,11 @@ void Gfx::quadXY(const float xy[8], float u0, float v0, float u1, float v1) {
     // logical space is top-down; GL NDC is bottom-up (render targets are sampled flipped, see Tex::flipV)
     float pos[8], uv[8] = {u0, v0, u1, v0, u0, v1, u1, v1};
     for (int i = 0; i < 4; i++) { pos[2 * i] = xy[2 * i] / tw * 2 - 1; pos[2 * i + 1] = 1 - xy[2 * i + 1] / th * 2; }
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    // Client-side arrays must not be interpreted as offsets into a bound VBO.
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glEnableVertexAttribArray(0); glEnableVertexAttribArray(1);
+#endif
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, pos);
     glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 0, uv);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);

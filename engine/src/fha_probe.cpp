@@ -322,7 +322,7 @@ FhaArchiveInfo inspect(const std::string& path,const std::string& name,const Key
 bool fhaProbe(const std::string& dir,FhaProbeResult& r,std::string& error) {
     r={}; error.clear();
     std::ostringstream report, inventory, diagnostics;
-    report<<"FHA 资源检测报告 v0.11（流程兼容测试）\n";
+    report<<"FHA 资源检测报告 v0.12（iOS 显示修复）\n";
     inventory<<"资源包\t存储大小（字节）\t原始大小字段（字节）\t资源原始路径\n";
     size_t total=0; TitleAssets title;
     auto finish=[&](){ r.report=report.str(); r.inventory=inventory.str(); };

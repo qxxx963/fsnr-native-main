@@ -79,3 +79,7 @@ Linux 本地实测四个用户样本包（boot.dat、smashboot.dat、mge00.bin�
 本地 Linux C++ 测试（用户提供的 boot、smashboot、pack00m、mge00 和 EXE）：27 份 FCF、524 节点、725 条连接，无无效连接；67/67 开头中文文本；自动试算 1→9→13→卫宫邸第一天目标；53/80 SELECTER 连接条件结构识别；465 份 root/data/kag 下的 KS 静态扫描无读取失败。存档读写、主线/测试隔离和损坏输入拒绝通过。iOS 主入口仅使用模拟 SDL 头文件进行了 C++ 语法检查，未使用 Xcode 或真机验证。完整四日规则、GUTL、脚本调用/跳转、加密音频及原版花札仍未实现。
 
 升级时替换 engine/src/fha_probe.h、fha_probe.cpp、fha_main.cpp 和 IOS_BUILD.md。不要重新导入游戏；保留原 Bundle ID。CMake 和 Actions 不变。
+
+## v0.12 — iOS black-screen presentation fix
+
+Use SDL_GetWindowWMInfo to bind UIKit's actual framebuffer and color renderbuffer before rendering and swapping. Query the drawable each frame. Add one-time GL/FBO and pixel sample diagnostics to the existing report for boot and title. No game data re-import or CMake change. This is a source fix for the confirmed incorrect default-framebuffer assumption; actual display must be verified on an iPhone.

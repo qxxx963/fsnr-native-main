@@ -266,12 +266,14 @@ static bool titlePreview(const FhaProbeResult& r,const std::string& dir) {
     bool fontInit=TTF_Init()==0;auto ui=openFont(r.uiFont,46);std::vector<TexPtr> captions;
     for(const char* t:{"新游戏","继续游戏","设置"})captions.push_back(label(ui.get(),t));
     std::string runtimeLog;auto runtime=fhaOpenRuntime(dir,runtimeLog);{std::ofstream f(dir+"/fha-probe.txt",std::ios::app);f<<"\n"<<runtimeLog;}
-    size_t current=0;bool quit=false,done=false;
+    size_t current=0;bool quit=false,done=false;bool firstPresent=true;
     msg("综合流程测试：新游戏从开头剧本进入真实 FCF 节点连接，继续读取独立流程存档。设置可进入四日地点、流程图和小游戏测试。原版条件为兼容规则试算。");
     while(!done&&!quit){
         g_gfx.beginFrame();g_gfx.clear(0,0,0,1);fit(*backgrounds[current],0,0,Gfx::W,Gfx::H);if(logo)fit(*logo,90,60,850,530);
         for(size_t i=0;i<buttons.size();++i){float y=380+135*i;g_gfx.fillRectF(1250,y,520,108,{0,0,0,.35f});if(buttons[i])fit(*buttons[i],1250,y,300,108);if(captions[i])fit(*captions[i],1550,y+10,205,88);}
-        g_gfx.present();float x=0,y=0;
+        g_gfx.present(firstPresent);
+        if(firstPresent){std::ofstream f(dir+"/fha-probe.txt",std::ios::app);f<<"\n标题画面输出："<<g_gfx.displayReport()<<'\n';firstPresent=false;}
+        float x=0,y=0;
         if(nextTap(x,y,quit)){
             sound.play();int b=-1;
             if(x>=1250&&x<=1770&&y>=380&&y<758){int ix=int((y-380)/135);if(ix<3&&y<380+ix*135+108)b=ix==0?1:ix==1?2:3;}
@@ -312,8 +314,9 @@ int main(int,char**) {
     if(!ok){reportDialog(dir,err+"\n检测报告已保存，可一键导出。",SDL_MESSAGEBOX_ERROR);return 1;}
     auto tex=g_gfx.fromMemory(r.bootImage.data(),r.bootImage.size());
     if(!tex){reportDialog(dir,"FPD 资源检测通过，但图片解码失败。\n检测报告已保存，可一键导出。",SDL_MESSAGEBOX_ERROR);return 1;}
-    g_gfx.beginFrame();g_gfx.clear(0,0,0,1);float sc=std::min(float(Gfx::W)/tex->w,float(Gfx::H)/tex->h);float w=tex->w*sc,h=tex->h*sc;g_gfx.draw(*tex,(Gfx::W-w)/2,(Gfx::H-h)/2,w,h);g_gfx.present();
-    std::string summary="FHA 综合流程测试 v0.11：\n通过："+std::to_string(r.archives.size())+" 个资源包；跳过："+std::to_string(r.skippedArchives)+" 个；缺失："+std::to_string(r.missingArchives)+" 个。\n";
+    g_gfx.beginFrame();g_gfx.clear(0,0,0,1);float sc=std::min(float(Gfx::W)/tex->w,float(Gfx::H)/tex->h);float w=tex->w*sc,h=tex->h*sc;g_gfx.draw(*tex,(Gfx::W-w)/2,(Gfx::H-h)/2,w,h);g_gfx.present(true);
+    {std::ofstream f(dir+"/fha-probe.txt",std::ios::app);f<<"\n启动画面输出："<<g_gfx.displayReport()<<'\n';}
+    std::string summary="FHA 综合流程测试 v0.12：\n通过："+std::to_string(r.archives.size())+" 个资源包；跳过："+std::to_string(r.skippedArchives)+" 个；缺失："+std::to_string(r.missingArchives)+" 个。\n";
     summary+="官方简体中文 EPK：通过 "+std::to_string(r.chineseTables)+" 个，失败 "+std::to_string(r.failedChineseTables)+" 个；首段中文匹配 "+std::to_string(r.openingChinese)+"/"+std::to_string(r.openingMessages)+" 段。\n";
     summary+="已生成检测报告。可进入标题、中文剧情演出及四日地图测试。新增 FCF 自动跳转、主线与测试存档分离、全量指令检查；原版事件解锁、花札完整规则和加密音频未实现。";
     bool quit=false;
@@ -321,7 +324,7 @@ int main(int,char**) {
         // Redraw the boot warning when returning from the artwork preview.
         g_gfx.beginFrame();g_gfx.clear(0,0,0,1);fit(*tex,0,0,Gfx::W,Gfx::H);g_gfx.present();
         const SDL_MessageBoxButtonData buttons[]={{SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT,4,"进入综合预览"},{0,3,"一键导出报告"},{SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT,0,"关闭"}};
-        int b=dialog("FHA 综合流程测试 v0.11",summary,SDL_MESSAGEBOX_INFORMATION,buttons,3);
+        int b=dialog("FHA 综合流程测试 v0.12",summary,SDL_MESSAGEBOX_INFORMATION,buttons,3);
         if(b==4) quit=titlePreview(r,dir);
         else if(b==3) exportReports(dir);
         else break;
