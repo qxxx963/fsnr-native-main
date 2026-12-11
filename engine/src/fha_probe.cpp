@@ -405,34 +405,66 @@ std::map<std::string,FhaEntry> runtimeIndex(const std::string& path,const Key& k
 }
 struct Command {std::string name;std::map<std::string,std::string> a;std::string get(const std::string& k)const{auto i=a.find(k);return i==a.end()?"":i->second;}int num(const std::string& k,int def=0)const{try{return std::stoi(get(k));}catch(...){return def;}}};
 Command parseCommand(const std::string& line){Command c;size_t i=1;while(i<line.size()&&!std::isspace((unsigned char)line[i]))c.name+=line[i++];while(i<line.size()){while(i<line.size()&&std::isspace((unsigned char)line[i]))++i;if(i>=line.size()||line[i]==';')break;size_t b=i;while(i<line.size()&&line[i]!='='&&!std::isspace((unsigned char)line[i]))++i;if(i>=line.size()||line[i]!='='){while(i<line.size()&&!std::isspace((unsigned char)line[i]))++i;continue;}auto key=line.substr(b,i-b);++i;std::string val;if(i<line.size()&&(line[i]=='\"'||line[i]=='\'')){char q=line[i++];while(i<line.size()&&line[i]!=q)val+=line[i++];if(i<line.size())++i;}else{while(i<line.size()&&!std::isspace((unsigned char)line[i]))val+=line[i++];}c.a[key]=val;}return c;}
-void applyLayer(FhaFrame& st,FhaLayer l){auto it=std::find_if(st.layers.begin(),st.layers.end(),[&](const FhaLayer& a){return a.index==l.index;});if(it!=st.layers.end())*it=std::move(l);else if(st.layers.size()<24)st.layers.push_back(std::move(l));std::sort(st.layers.begin(),st.layers.end(),[](const FhaLayer&a,const FhaLayer&b){return a.index<b.index;});}
+// Layer identity is independent of z/index. Position aliases follow the FSN engine.
+std::string normFhaPos(std::string p){if(p=="l")return "left";if(p=="r")return "right";if(p=="lc")return "leftcenter";if(p=="rc")return "rightcenter";if(p=="c")return "center";return p;}
+int charSlot(const std::string& p){return p=="left"?0:p=="right"?1:p=="leftcenter"?2:p=="rightcenter"?3:4;}
+bool hasNumber(const Command& c,const char* key){auto a=c.get(key);if(a.empty())return false;try{size_t n=0;auto v=std::stoi(a,&n);return n==a.size()&&v>=0&&v<=100000;}catch(...){return false;}}
+int fgSlot(const Command& c){return hasNumber(c,"layer")?c.num("layer"):hasNumber(c,"index")?100001+c.num("index"):200001;}
+void sortLayers(FhaFrame& st){std::sort(st.layers.begin(),st.layers.end(),[](const FhaLayer&a,const FhaLayer&b){return a.index!=b.index?a.index<b.index:a.slot<b.slot;});}
+void applyLayer(FhaFrame& st,FhaLayer l){st.layers.erase(std::remove_if(st.layers.begin(),st.layers.end(),[&](const FhaLayer& a){return a.slot==l.slot||(!l.position.empty()&&a.position==l.position);}),st.layers.end());if(st.layers.size()<64)st.layers.push_back(std::move(l));sortLayers(st);}
+FhaVisualState visualState(const FhaFrame& f){return {f.background,f.layers,f.bgScale,f.bgX,f.bgY};}
+bool floatValue(const std::string& str,float& v){try{size_t end=0;auto a=trimSpace(str);v=std::stof(a,&end);return end==a.size()&&std::isfinite(v)&&std::abs(v)<=100000;}catch(...){return false;}}
+float number(const Command& c,const char* k,float fallback){float v;return floatValue(c.get(k),v)?v:fallback;}
+bool groups(const std::string& text,std::vector<std::vector<std::string>>& result,size_t maxFields){size_t p=0;while(p<text.size()){while(p<text.size()&&std::isspace((unsigned char)text[p]))++p;if(p==text.size())break;if(text[p]!='('||result.size()>=64)return false;auto e=text.find(')',p+1);if(e==std::string::npos)return false;auto fields=splitBy(text.substr(p+1,e-p-1),",");if(fields.size()>maxFields)return false;for(auto& f:fields){f=trimSpace(f);float v;if(!f.empty()&&!floatValue(f,v))return false;}result.push_back(std::move(fields));p=e+1;}return !result.empty();}
+std::string actorName(const std::string& s){auto n=stemName(s);auto d=n.find_first_of("0123456789");return d==std::string::npos||d==0?std::string():n.substr(0,d);}
 void parseScene(const Bytes& bytes,const TextMap& texts,FhaScene& out){
-    std::istringstream in(std::string(bytes.begin(),bytes.end()));std::string line;FhaFrame st;st.background="black";size_t pageStart=0;unsigned lineBreaks=0;
-    auto emit=[&](std::string text){if(text.empty())return;st.text=std::move(text);st.pageStart=pageStart;st.lineBreaks=lineBreaks;lineBreaks=0;out.frames.push_back(st);st.text.clear();st.sounds.clear();st.voice.clear();st.transitionMs=0;st.waitMs=0;};
-    auto transition=[&](const Command& c){st.transitionMs=std::clamp(c.num("time"),0,2500);};
-    auto fg=[&](const Command& c,const std::string& asset,int index){FhaLayer l;l.asset=asset;l.position=c.get("pos");l.index=index;l.alpha=std::clamp(c.num("opacity",255),0,255)/255.f;l.explicitXY=c.a.count("left")||c.a.count("top");l.x=c.num("left");l.y=c.num("top");if(!l.asset.empty())applyLayer(st,std::move(l));};
+    std::istringstream in(std::string(bytes.begin(),bytes.end()));std::string line;FhaFrame st;st.background="black";size_t pageStart=0;unsigned lineBreaks=0;size_t scriptLine=0;FhaVisualState before,frozen;bool hasFrozen=false;int timelineMs=0;size_t timelineKeys=0;
+    auto append=[&](FhaVisualStep step){if(step.ms<=0||step.keys.empty())return;if(st.timeline.size()>=64||timelineMs>=30000||timelineKeys+step.keys.size()>256){++out.unsupported["visual:timeline-limit"];return;}step.ms=std::min(step.ms,30000-timelineMs);timelineMs+=step.ms;timelineKeys+=step.keys.size();st.timeline.push_back(std::move(step));};
+    auto emit=[&](std::string text){if(text.empty())return;st.text=std::move(text);st.pageStart=pageStart;st.lineBreaks=lineBreaks;st.scriptLine=scriptLine;lineBreaks=0;out.frames.push_back(st);st.visualTrace.clear();st.text.clear();st.sounds.clear();st.voice.clear();st.transitionMs=0;st.waitMs=0;st.timeline.clear();timelineMs=0;timelineKeys=0;if(hasFrozen){++out.unsupported["visual:back-page-at-message"];hasFrozen=false;}};
+    auto duration=[&](const Command& c,int def=0){return std::clamp(c.num("time",def),0,30000);};
+    auto transition=[&](const Command& c,FhaVisualStep::Kind kind=FhaVisualStep::Crossfade,int def=0){
+        st.transitionMs=duration(c,def);if(c.get("page")=="back"){if(!hasFrozen){frozen=before;hasFrozen=true;}return;}
+        if(hasFrozen&&c.name!="transex"&&c.name!="transexT"&&c.name!="transex_w"&&c.name!="trans"&&c.name!="redraw")return;
+        FhaVisualStep step;step.kind=kind;step.ms=st.transitionMs;step.accel=std::clamp(number(c,"accel",0),-8.f,8.f);step.keys={hasFrozen?frozen:before,visualState(st)};hasFrozen=false;
+        if(c.name=="ld_notrans"||c.name=="cl_notrans")step.ms=0;
+        step.rule=c.get("method")=="crossfade"||c.get("rule")=="クロスフェード"?"":c.get("rule");step.vague=std::clamp(number(c,"vague",64)/255.f,0.f,1.f);append(std::move(step));};
+    auto geometry=[&](FhaLayer& l,const Command& c){if(hasNumber(c,"index"))l.index=c.num("index");if(c.a.count("left")){l.explicitX=true;l.x=number(c,"left",l.x);l.scriptX=false;}if(c.a.count("top")){l.explicitY=true;l.y=number(c,"top",l.y);l.scriptY=false;}if(c.a.count("opacity"))l.alpha=std::clamp(number(c,"opacity",255),0.f,255.f)/255.f;if(c.a.count("mag"))l.scale=std::clamp(number(c,"mag",l.scale),0.f,16.f);if(c.a.count("deg"))l.rotation=number(c,"deg",l.rotation);if(c.a.count("fliplr"))l.flipX=c.get("fliplr")=="true"||c.get("fliplr")=="1";if(c.a.count("flipud"))l.flipY=c.get("flipud")=="true"||c.get("flipud")=="1";};
+    auto fg=[&](const Command& c,const std::string& asset,int slot,std::string pos){if(asset.empty())return;FhaLayer l;l.asset=asset;l.position=pos;l.slot=slot;geometry(l,c);applyLayer(st,std::move(l));};
+    auto ld=[&](const Command& c,const std::string& asset,std::string pos){if(asset.empty())return;pos=normFhaPos(pos);int slot=hasNumber(c,"layer")?c.num("layer"):-1;if(slot>=0&&pos.empty())for(auto& l:st.layers)if(l.slot==slot)pos=l.position;if(pos.empty())pos="center";if(slot<0){slot=charSlot(pos);for(auto& l:st.layers)if(l.position==pos){slot=l.slot;break;}}fg(c,asset,slot,pos);};
+    auto erase=[&](auto pred){auto before=st.layers.size();st.layers.erase(std::remove_if(st.layers.begin(),st.layers.end(),pred),st.layers.end());return before!=st.layers.size();};
+    auto target=[&](const Command& c,const std::string& name){std::vector<size_t> hits;auto pos=normFhaPos(c.get("pos"));for(size_t i=0;i<st.layers.size();++i){auto& l=st.layers[i];if(hasNumber(c,"layer")&&l.slot!=c.num("layer"))continue;if(!hasNumber(c,"layer")&&hasNumber(c,"index")&&l.index!=c.num("index"))continue;if(!pos.empty()&&l.position!=pos)continue;if(!name.empty()&&stemName(l.asset)!=stemName(name))continue;hits.push_back(i);}return hits;};
     while(std::getline(in,line)){
-        if(line.compare(0,3,"\xef\xbb\xbf")==0)line.erase(0,3);line=trimSpace(line);if(line.rfind("*page",0)==0){pageStart=out.frames.size();lineBreaks=0;continue;}if(line.empty()||line[0]==';'||line[0]=='*')continue;
+        ++scriptLine;if(line.compare(0,3,"\xef\xbb\xbf")==0)line.erase(0,3);line=trimSpace(line);if(line.rfind("*page",0)==0){pageStart=out.frames.size();lineBreaks=0;continue;}if(line.empty()||line[0]==';'||line[0]=='*')continue;
         if(line.rfind("$$$message_",0)==0){auto end=line.find("$$$",3);if(end==std::string::npos)continue;auto it=texts.find(line.substr(3,end-3));std::string t;if(it!=texts.end())t=cleanText(it->second);if(!t.empty())++out.matched;else{auto pos=line.find(";;");if(pos==std::string::npos)continue;t=cleanText(line.substr(pos+2));if(t.empty())continue;++out.fallback;}emit(std::move(t));continue;}
-        if(line[0]!='@')continue;auto c=parseCommand(line);auto n=c.name,s=c.get("storage");++out.commands;
-        if(n=="fadein"){if(!s.empty())st.background=s;st.layers.clear();transition(c);}
-        else if(n=="dash"){if(c.get("layer")=="base"&&!s.empty())st.background=s;else ++out.unsupported[n];transition(c);}
-        else if(n=="rep"){if(!c.get("bg").empty())st.background=c.get("bg");st.layers.clear();auto a=splitBy(c.get("storages"),","),ids=splitBy(c.get("indexes"),","),xs=splitBy(c.get("lefts"),","),ys=splitBy(c.get("tops"),","),ps=splitBy(c.get("opacities"),",");for(size_t i=0;i<a.size();++i){Command copy=c;int id=1000+int(i);try{if(i<ids.size())id=std::stoi(ids[i]);}catch(...){}if(i<xs.size()&&!xs[i].empty())copy.a["left"]=xs[i];if(i<ys.size()&&!ys[i].empty())copy.a["top"]=ys[i];if(i<ps.size()&&!ps[i].empty())copy.a["opacity"]=ps[i];fg(copy,a[i],id);}transition(c);}
-        else if(n=="fg"){fg(c,s,c.num("index",1000));transition(c);}
-        else if(n=="chgfg"){
-            auto matches=[&](const FhaLayer& l){return (c.get("last").empty()||l.asset==c.get("last"))&&(c.get("pos").empty()||l.position==c.get("pos"))&&(!c.a.count("index")||l.index==c.num("index"));};
-            auto it=std::find_if(st.layers.rbegin(),st.layers.rend(),matches);
-            if(!s.empty()&&it!=st.layers.rend()){it->asset=s;if(c.a.count("opacity"))it->alpha=std::clamp(c.num("opacity"),0,255)/255.f;}
-            else if(!s.empty()&&st.layers.empty())fg(c,s,c.num("index",1000));else ++out.unsupported["chgfg:target"];
-            transition(c);
+        if(line[0]!='@')continue;auto c=parseCommand(line);auto n=c.name,s=c.get("storage");if(s.empty())s=c.get("file");++out.commands;before=visualState(st);if((c.get("nowait")=="true"||c.get("nowait")=="1")&&(n=="move"||n=="movefg"||n=="dash"||n=="dashcombo"||n=="quake"||n=="shock"))++out.unsupported[n+":parallel-timing"];
+        if(n=="fadein"||n=="bg"){if(!s.empty()){st.background=s;st.bgScale=1;st.bgX=960;st.bgY=540;}if(!c.a.count("noclear"))st.layers.clear();transition(c);}
+        else if(n=="blackout"||n=="whiteout"||n=="black"||n=="white"||n=="flushover"){st.background=(n=="blackout"||n=="black")?"black":"white";st.layers.clear();st.bgScale=1;st.bgX=960;st.bgY=540;transition(c,FhaVisualStep::Crossfade,n=="blackout"?1000:0);}
+        else if(n=="dash"||n=="dashcombo"||n=="dashcomboT"){if(!s.empty()&&s!=st.background){st.background=s;st.bgScale=1;}if(c.get("hidefg")=="true")st.layers.clear();st.bgX=number(c,"cx",640)*1.5f;st.bgY=number(c,"cy",360)*1.5f;float mag=std::clamp(number(c,"mag",1),.05f,16.f);auto start=visualState(st);start.bgScale=std::clamp(number(c,"imag",mag),.05f,16.f);st.bgScale=mag;if(c.get("page")!="back")before=std::move(start);transition(c,FhaVisualStep::Motion);}
+        else if(n=="stopdash")++out.unsupported["stopdash:async-stop"];
+        else if(n=="rep"){if(!c.get("bg").empty()){st.background=c.get("bg");st.bgScale=1;st.bgX=960;st.bgY=540;}st.layers.clear();auto a=splitBy(c.get("storages"),","),ids=splitBy(c.get("indexes"),","),xs=splitBy(c.get("lefts"),","),ys=splitBy(c.get("tops"),","),ps=splitBy(c.get("opacities"),","),poss=splitBy(c.get("poss"),",");for(size_t i=0;i<a.size();++i){if(a[i].empty()||a[i]=="white")continue;Command copy;auto put=[&](const char* k,const std::vector<std::string>& v){if(i<v.size()&&!v[i].empty())copy.a[k]=v[i];};put("index",ids);put("left",xs);put("top",ys);put("opacity",ps);auto pos=i<poss.size()?normFhaPos(poss[i]):"";if(!pos.empty())ld(copy,a[i],pos);else fg(copy,a[i],hasNumber(copy,"index")?fgSlot(copy):200002+int(i),"");}transition(c);}
+        else if(n=="ld"||n=="ld_auto"||n=="ld_notrans"||n=="ldT"){ld(c,s,c.get("pos"));transition(c);}
+        else if(n=="ldall"||n=="ldallT"){erase([](const FhaLayer& l){return !l.position.empty();});for(auto k:{"l","r","c","lc","rc"}){Command copy;auto z=c.get(std::string("i")+k);if(!z.empty())copy.a["index"]=z;ld(copy,c.get(k),k);}transition(c);}
+        else if(n=="cl"||n=="cl_auto"||n=="cl_notrans"||n=="clT"||n=="clall"){auto pos=normFhaPos(c.get("pos"));if(n=="clall")pos="all";erase([&](const FhaLayer& l){return !l.position.empty()&&(pos.empty()||pos=="all"||l.position==pos)&&(!hasNumber(c,"layer")||l.slot==c.num("layer"));});transition(c);}
+        else if(n=="fg"||n=="imageex"||n=="image"){int slot=fgSlot(c);if(c.get("visible")=="false")erase([&](const FhaLayer& l){return l.slot==slot;});else {auto pos=normFhaPos(c.get("pos"));for(auto& l:st.layers)if(l.slot==slot&&pos.empty())pos=l.position;fg(c,s.empty()?c.get("file"):s,slot,pos);}transition(c);}
+        else if(n=="chgfg"){if(s.empty())s=c.get("file");auto hits=target(c,c.get("last"));bool explicitTarget=hasNumber(c,"layer")||hasNumber(c,"index")||!c.get("pos").empty()||!c.get("last").empty();if(!explicitTarget){hits.clear();auto who=actorName(s);if(!who.empty())for(size_t i=0;i<st.layers.size();++i)if(actorName(st.layers[i].asset)==who)hits.push_back(i);if(hits.empty()&&st.layers.size()==1)hits.push_back(0);}if(hits.size()==1&&!s.empty()){auto& l=st.layers[hits[0]];l.asset=s;geometry(l,c);sortLayers(st);}else ++out.unsupported["chgfg:target"];transition(c);}
+        else if(n=="clfg"){auto pos=normFhaPos(c.get("pos"));auto names=splitBy(c.get("storages"),",");bool explicitTarget=hasNumber(c,"layer")||hasNumber(c,"index")||!s.empty()||!c.get("storages").empty()||(!pos.empty()&&pos!="all");if(c.a.count("range")){++out.unsupported["clfg:range"];}else if(!erase([&](const FhaLayer& l){if(!explicitTarget)return l.position.empty();return (!hasNumber(c,"layer")||l.slot==c.num("layer"))&&(!hasNumber(c,"index")||l.index==c.num("index"))&&(s.empty()||stemName(s)==stemName(l.asset))&&(c.get("storages").empty()||std::any_of(names.begin(),names.end(),[&](const std::string& a){return stemName(a)==stemName(l.asset);}))&&(pos.empty()||pos=="all"||l.position==pos);})&&explicitTarget)++out.unsupported["clfg:target"];transition(c);}
+        else if(n=="movefg"||n=="move"||n=="opacity"){
+            bool affine=c.a.count("affine")||c.a.count("base"), path=c.a.count("path");std::vector<std::vector<std::string>> keyGroups;
+            if((affine&&path)||(path&&!groups(c.get("path"),keyGroups,4))||(affine&&c.a.count("affine")&&!groups(c.get("affine"),keyGroups,7))){++out.unsupported[n+":keyframes"];continue;}
+            auto hits=target(c,s);if(affine&&!c.get("base").empty()){int slot=fgSlot(c);std::string pos;int order=c.num("index",1000);for(auto& l:st.layers)if(l.slot==slot){pos=l.position;order=l.index;break;}FhaLayer l;l.asset=c.get("base");l.slot=slot;l.position=pos;l.index=order;applyLayer(st,l);hits.clear();for(size_t i=0;i<st.layers.size();++i)if(st.layers[i].slot==slot)hits.push_back(i);}
+            if(hits.size()!=1){++out.unsupported[n+":target"];continue;}
+            auto& l=st.layers[hits[0]];FhaVisualStep step;step.kind=FhaVisualStep::Motion;step.ms=duration(c);step.accel=std::clamp(number(c,"accel",0),-8.f,8.f);
+            if(affine){l.affine=true;l.explicitX=l.explicitY=true;l.scriptX=l.scriptY=false;l.x=number(c,"px",640)*1.5f;l.y=number(c,"py",360)*1.5f;l.rotation=number(c,"deg",0);l.scale=std::clamp(number(c,"mag",1),0.f,16.f);l.alpha=std::clamp(number(c,"opacity",255),0.f,255.f)/255.f;l.pivotXSet=c.a.count("cx");l.pivotYSet=c.a.count("cy");l.pivotX=number(c,"cx",0)*1.5f;l.pivotY=number(c,"cy",0)*1.5f;}
+            step.keys.push_back(visualState(st));
+            if(affine||path){if(path&&(c.a.count("mx")||c.a.count("my")))++out.unsupported[n+":path-pivot"];for(auto& g:keyGroups){auto val=[&](size_t i,float& v){return i<g.size()&&floatValue(g[i],v);};float v;if(val(0,v)){l.explicitX=true;l.scriptX=path;l.x=affine?v*1.5f:v;}if(val(1,v)){l.explicitY=true;l.scriptY=path;l.y=affine?v*1.5f:v;}if(affine){if(val(2,v))l.rotation=v;if(val(3,v))l.scale=std::clamp(v,0.f,16.f);if(val(4,v))l.alpha=std::clamp(v,0.f,255.f)/255.f;if(val(5,v)){l.pivotXSet=true;l.pivotX=v*1.5f;}if(val(6,v)){l.pivotYSet=true;l.pivotY=v*1.5f;}}else{l.affine=false;if(val(2,v))l.alpha=std::clamp(v,0.f,255.f)/255.f;if(val(3,v))l.scale=std::clamp(v,0.f,16.f);}step.keys.push_back(visualState(st));}}
+            else{if(l.affine&&(c.a.count("left")||c.a.count("top"))){++out.unsupported[n+":affine-to-top-left"];l.affine=false;}geometry(l,c);step.keys.push_back(visualState(st));}
+            sortLayers(st);if(c.get("page")=="back"){if(!hasFrozen){frozen=before;hasFrozen=true;}}else if(!hasFrozen)append(std::move(step));
         }
-        else if(n=="clfg"){
-            auto names=splitBy(c.get("storages"),",");auto pos=c.get("pos");
-            if(s.empty()&&c.get("storages").empty()&&pos.empty()&&!c.a.count("layer")&&!c.a.count("range"))st.layers.clear();
-            else {auto before=st.layers.size();st.layers.erase(std::remove_if(st.layers.begin(),st.layers.end(),[&](const FhaLayer& l){return (!s.empty()&&l.asset==s)||(!c.get("storages").empty()&&std::find(names.begin(),names.end(),l.asset)!=names.end())||(!pos.empty()&&l.position==pos);}),st.layers.end());if(before==st.layers.size())++out.unsupported["clfg:target"];}
-            transition(c);
-        }
-        else if(n=="movefg"){for(auto& l:st.layers)if(s.empty()||l.asset==s){if(c.a.count("left")){l.x=c.num("left");l.explicitXY=true;}if(c.a.count("top")){l.y=c.num("top");l.explicitXY=true;}if(c.a.count("opacity"))l.alpha=std::clamp(c.num("opacity"),0,255)/255.f;}transition(c);}
+        else if(n=="quake"||n=="quakeT"||n=="shock"||n=="shockT"){FhaVisualStep step;step.kind=FhaVisualStep::Shake;step.ms=duration(c,500);step.shakeX=std::clamp(number(c,"hmax",10)*1.5f,0.f,300.f);step.shakeY=std::clamp(number(c,"vmax",10)*1.5f,0.f,300.f);step.keys={visualState(st)};append(std::move(step));}
+        else if(n=="wm"||n=="wt"||n=="wquake"||n=="wshock"){} // playback is serial, so these waits are implicit
+        else if(n=="stopmove"||n=="stopquake")++out.unsupported[n+":async-stop"];
+        else if(n=="superpose"){Command copy=c;fg(copy,s,400001,"");for(auto& l:st.layers)if(l.slot==400001){l.index=200000;l.x=l.y=0;l.explicitX=l.explicitY=true;}sortLayers(st);transition(c);}
+        else if(n=="superpose_off"){erase([](const FhaLayer& l){return l.slot==400001;});transition(c);}
         else if(n=="play"){st.bgm=s;st.bgmVolume=std::clamp(c.num("volume",100),0,100);st.bgmLoop=c.get("loop")!="false"&&c.get("loop")!="0";}
         else if(n=="fadebgm")st.bgmVolume=std::clamp(c.num("volume",100),0,100);
         else if(n=="playstop")st.bgm.clear();
@@ -443,16 +475,30 @@ void parseScene(const Bytes& bytes,const TextMap& texts,FhaScene& out){
         else if(n=="fadese"){if(s.empty()||stemName(s)==stemName(st.ambient))st.ambientVolume=std::clamp(c.num("volume",100),0,100);else ++out.unsupported["fadese:target"];}
         else if(n=="setnighttime")st.night=true;
         else if(n=="setdaytime")st.night=false;
-        else if(n=="wait")st.waitMs=std::min(2000,st.waitMs+std::clamp(c.num("time"),0,2000));
-        else if(n=="transex")transition(c);
+        else if(n=="wait"){FhaVisualStep step;step.kind=FhaVisualStep::Hold;step.ms=duration(c);step.keys={hasFrozen?frozen:visualState(st)};append(std::move(step));if(c.get("mode")=="until"||c.get("canskip")=="false")++out.unsupported["wait:mode"];}
+        else if(n=="transex"||n=="transexT"||n=="transex_w"||n=="trans"||n=="redraw"){if(hasFrozen)transition(c,FhaVisualStep::Crossfade,500);else ++out.unsupported["transition:no-back-page"];}
         else if(n=="return"){out.ended=true;break;}
         else if(n=="pg"||n=="pgnl"||n=="pgtg"){pageStart=out.frames.size();lineBreaks=0;}
         else if(n=="r"||n=="lr"||n=="br")lineBreaks=std::min(12u,lineBreaks+1);
         else if(n=="p"||n=="setmenumode"){}
         else ++out.unsupported[n];
+        // Keep only visual command names/arguments; no dialogue or audio content.
+        if(n=="wait"||n=="opacity"||n=="dash"||n=="dashcombo"||n=="dashcomboT"||n=="quake"||n=="shock"||n=="quakeT"||n=="shockT"||n=="transex"||n=="transexT"||n=="transex_w"||n=="superpose"||n=="superpose_off"||n=="rep"||n=="fg"||n=="ld"||n=="ldall"||n=="chgfg"||n=="clfg"||n=="cl"||n=="clall"||n=="movefg"||n=="move"||n=="image"||n=="imageex"||n=="bg"||n=="fadein"||n=="blackout"||n=="whiteout"||n=="ld_auto"||n=="ld_notrans"||n=="ldT"||n=="ldallT"||n=="cl_auto"||n=="cl_notrans"||n=="clT"){
+            if(st.visualTrace.size()>=32)st.visualTrace.erase(st.visualTrace.begin());st.visualTrace.push_back(std::to_string(scriptLine)+" "+line.substr(0,512));}
     }
 }
 }
+FhaVisualPose fhaLayerPose(const FhaLayer& l,float w,float h){
+    float sc=std::min(1.f,std::min(1920.f/std::max(1.f,w),1080.f/std::max(1.f,h)));float bw=w*sc,bh=h*sc;
+    FhaVisualPose p;p.w=bw*l.scale;p.h=bh*l.scale;p.alpha=l.alpha;p.rotation=l.rotation;
+    float anchor=l.position=="left"?.25f:l.position=="right"?.75f:l.position=="leftcenter"?.375f:l.position=="rightcenter"?.625f:.5f;
+    if(l.affine){float cx=(l.pivotXSet?l.pivotX:bw/2)*l.scale,cy=(l.pivotYSet?l.pivotY:bh/2)*l.scale;p.x=l.x-cx;p.y=l.y-cy;p.cx=l.x;p.cy=l.y;}
+    else{p.x=l.explicitX?(l.scriptX?(w==2040?l.x*2.4f-60:l.x*2.f+160):l.x):1920*anchor-p.w/2;p.y=l.explicitY?(l.scriptY?(h==1200?l.y*1.8f-60:l.y*1.8f):l.y):1080-p.h;p.cx=p.x+p.w/2;p.cy=p.y+p.h/2;}return p;
+}
+FhaVisualPose fhaMixPose(const FhaVisualPose& a,const FhaVisualPose& b,float t){auto m=[&](float x,float y){return x+(y-x)*t;};return {m(a.x,b.x),m(a.y,b.y),m(a.w,b.w),m(a.h,b.h),m(a.alpha,b.alpha),m(a.rotation,b.rotation),m(a.cx,b.cx),m(a.cy,b.cy)};}
+FhaVisualSample fhaSampleVisual(const std::vector<FhaVisualStep>& timeline,unsigned elapsed){for(auto& step:timeline){if(step.ms<=0||step.keys.empty())continue;if(elapsed>=unsigned(step.ms)){elapsed-=unsigned(step.ms);continue;}float t=float(elapsed)/step.ms,progress=t;if(step.accel>0)t=std::pow(t,step.accel);else if(step.accel<0)t=1-std::pow(1-t,-step.accel);if(step.keys.size()<2)return {&step,0,t,progress};float k=t*(step.keys.size()-1);size_t i=std::min(step.keys.size()-2,size_t(k));return {&step,i,k-i,progress};}return {};}
+void fhaParseSceneForTest(const std::string& script,FhaScene& scene){scene={};parseScene(Bytes(script.begin(),script.end()),{},scene);}
+
 struct FhaRuntime {Key key;std::map<std::string,FhaEntry> files;std::map<std::pair<std::string,std::string>,FhaEntry> assets;TextMap texts;};
 std::shared_ptr<FhaRuntime> fhaOpenRuntime(const std::string& dir,std::string& diagnostics){
     auto r=std::make_shared<FhaRuntime>();std::ostringstream log;
@@ -571,8 +617,9 @@ int fhaAutoRoute(const FhaFlowNode& n,const FhaFlags& flags){
     return -1;
 }
 std::string fhaAuditScripts(FhaRuntime& r){
-    std::map<std::string,size_t> commands,unsupported;size_t scripts=0,failed=0,frames=0,matched=0,fallback=0;
-    for(auto& kv:r.files){if(kv.first.rfind("root/data/kag/",0)!=0||!ends(kv.first,".ks"))continue;try{auto data=loadEntry(kv.second,r.key);FhaScene scene;parseScene(data,r.texts,scene);++scripts;frames+=scene.frames.size();matched+=scene.matched;fallback+=scene.fallback;for(auto& e:scene.unsupported)unsupported[e.first]+=e.second;std::istringstream in(std::string(data.begin(),data.end()));std::string line;while(std::getline(in,line)){line=trimSpace(line);if(!line.empty()&&line[0]=='@')++commands[parseCommand(line).name];}}catch(...){++failed;}}
+    std::map<std::string,size_t> commands,unsupported;std::map<std::string,std::set<std::string>> examples;size_t scripts=0,failed=0,frames=0,matched=0,fallback=0,visualSteps=0;
+    const std::set<std::string> visualTags={"move","movefg","opacity","dash","dashcombo","dashcomboT","stopmove","stopdash","quake","quakeT","shock","shockT","stopquake","lquake","stoplquake","wait","wm","wt","wquake","wshock","transex","transexT","transex_w","trans","redraw","superpose","superpose_off","haze","noise","smudge","fadein","blackout","whiteout","rep","ld","cl","fg","chgfg","clfg","image","imageex"};
+    for(auto& kv:r.files){if(kv.first.rfind("root/data/kag/",0)!=0||!ends(kv.first,".ks"))continue;try{auto data=loadEntry(kv.second,r.key);FhaScene scene;parseScene(data,r.texts,scene);++scripts;frames+=scene.frames.size();for(auto& f:scene.frames)visualSteps+=f.timeline.size();matched+=scene.matched;fallback+=scene.fallback;for(auto& e:scene.unsupported)unsupported[e.first]+=e.second;std::istringstream in(std::string(data.begin(),data.end()));std::string line;size_t ln=0;while(std::getline(in,line)){++ln;line=trimSpace(line);if(!line.empty()&&line[0]=='@'){auto c=parseCommand(line);++commands[c.name];if(visualTags.count(c.name)&&examples[c.name].size()<4)examples[c.name].insert(kv.first+":"+std::to_string(ln)+" "+line.substr(0,768));}}}catch(...){++failed;}}
     std::ostringstream out;out<<"\n全量 KS 静态兼容检查（不代表正确执行）\n已检查 "<<scripts<<" 份；读取失败 "<<failed<<"；文本快照 "<<frames<<"；中文 "<<matched<<"；回退 "<<fallback<<"\n";
-    for(auto& kv:commands)out<<"指令 @"<<kv.first<<"："<<kv.second<<"\n";for(auto& kv:unsupported)out<<"未模拟或目标不明 "<<kv.first<<"："<<kv.second<<"\n";return out.str();
+    out<<"演出时间轴步骤："<<visualSteps<<"\n";for(auto& kv:commands)out<<"指令 @"<<kv.first<<"："<<kv.second<<"\n";for(auto& kv:unsupported)out<<"未模拟或目标不明 "<<kv.first<<"："<<kv.second<<"\n";out<<"视觉指令样本（每种最多4条，不含对白行）：\n";for(auto& kv:examples)for(auto& a:kv.second)out<<a<<"\n";return out.str();
 }

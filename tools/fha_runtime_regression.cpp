@@ -1,4 +1,4 @@
-// Build from repository root: c++ -std=c++17 -O2 -Iengine/src tools/fha_runtime_regression.cpp engine/src/fha_probe.cpp engine/src/md5.cpp -lz -o fha-test
+// Build from repository root: c++ -std=c++17 -O2 -Iengine/src tools/fha_runtime_regression.cpp engine/src/fha_probe.cpp engine/src/md5.cpp engine/src/json.cpp -lz -o fha-test
 // Run: ./fha-test /path/to/locally-owned/FHA
 #include "fha_probe.h"
 #include <cassert>

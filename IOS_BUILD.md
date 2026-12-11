@@ -83,3 +83,19 @@ Linux 本地实测四个用户样本包（boot.dat、smashboot.dat、mge00.bin�
 ## v0.12 — iOS black-screen presentation fix
 
 Use SDL_GetWindowWMInfo to bind UIKit's actual framebuffer and color renderbuffer before rendering and swapping. Query the drawable each frame. Add one-time GL/FBO and pixel sample diagnostics to the existing report for boot and title. No game data re-import or CMake change. This is a source fix for the confirmed incorrect default-framebuffer assumption; actual display must be verified on an iPhone.
+
+## FHA v0.13 重建版（基于 v0.12 源码）
+
+- 从手机已经导入的原版资源中读取 `root/data/fuzz/release/root/resident/KAGTextConfig.json` 的 `ck/main_font` 与 `ck/scenario_window`，校验字号、行高、边距、文字区域及字体文件。成功后使用配置驱动的全屏文字排版、黑色描边、UTF-8 换行；失败则保留 v0.12 的阅读框。
+- 识别 `*page`、`@pg`、`@pgnl`、`@pgtg`、`@r`、`@lr`、`@br` 的基础分页/换行作用，按原来消息序号累计本页内容，存档编号不变。过长页显示最新若干行；不等于完整原版排版（逐字、标点禁则、ruby、特殊字效等尚未实现）。
+- 剧情中点击推进；配置排版模式左下角上一段、右上角返回。设置中可切换回 v0.12 排版（本次启动有效）。原版字体无法打开时回退旧阅读器。
+- GUTL/GUTC 文件按原版资源索引扫描，记录长度校验、已知 GUTL 分区边界、索引字数、标题相关标识和偏移。GUTC 仅验证文件头；没有把未验证的二进制字段当成控件坐标。标题仍使用 v0.12 原版素材预览、原版布局自动渲染未完成。报告可继续一键导出，不含原版图片、脚本文本或完整布局文件。
+- 此次仅收到 v0.12 源码 ZIP，没有收到实际 FHA 资源、旧 v0.13 源码或报告，无法重现此前声称的 215 份真实布局解析结果。已在 Linux 编译解析模块并运行合成配置、分区边界和分页单元测试；iOS 主入口仅做模拟 SDL 声明下的 C++ 语法检查，未进行真实 Xcode 编译或真机验证。
+- 不修改 CMake、Actions、Bundle ID、gfx.cpp 或存档格式。覆盖补丁并重新构建安装；无需重新导入游戏。进入综合预览后才能产生新增 UI 诊断，之后通过一键导出发送报告。
+
+合成单元测试（不需要游戏数据）：
+
+```sh
+c++ -std=c++17 -O2 -Iengine/src tools/fha_ui_regression.cpp engine/src/fha_probe.cpp engine/src/md5.cpp engine/src/json.cpp -lz -o /tmp/fha-ui-test
+/tmp/fha-ui-test
+```
