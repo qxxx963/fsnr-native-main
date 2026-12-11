@@ -182,22 +182,52 @@ struct SceneAudio {
 struct ScenePosition {std::string path="root/data/kag/真・冒頭-01.ks";size_t frame=0;int day=1,location=0;};
 static bool saveScenePosition(const std::string& dir,const ScenePosition& pos,bool graph=false){auto path=dir+(graph?"/fha-graph-scene-v1.save":"/fha-scene-v1.save"),tmp=path+".tmp";std::ofstream f(tmp);f<<"FHASCENE1\n"<<pos.day<<' '<<pos.location<<' '<<pos.frame<<'\n'<<pos.path<<'\n';f.close();return bool(f)&&std::rename(tmp.c_str(),path.c_str())==0;}
 static ScenePosition readScenePosition(const std::string& dir,bool graph=false){ScenePosition p;std::ifstream f(dir+(graph?"/fha-graph-scene-v1.save":"/fha-scene-v1.save"));std::string version,path;int day,location;size_t frame;if(std::getline(f,version)&&version=="FHASCENE1"&&(f>>day>>location>>frame)){f.ignore(4096,'\n');if(std::getline(f,path)&&day>=1&&day<=4&&location>=0&&location<=3&&path.rfind("root/data/kag/",0)==0){p={path,frame,day,location};}}return p;}
+// Wrap at UTF-8 character boundaries with SDL_ttf's actual glyph advances.
+// This is a page preview; original punctuation/ruby/timeline rules are not yet implemented.
+static std::vector<std::string> wrapPage(TTF_Font* font,const std::string& text,int width){
+    std::vector<std::string> lines;std::string line;
+    for(size_t i=0;i<text.size();){size_t j=i+1;while(j<text.size()&&(static_cast<unsigned char>(text[j])&0xc0)==0x80)++j;
+        auto c=text.substr(i,j-i);i=j;if(c=="\r")continue;if(c=="\n"){lines.push_back(line);line.clear();continue;}
+        auto candidate=line+c;int w=0,h=0;
+        if(!line.empty()&&TTF_SizeUTF8(font,candidate.c_str(),&w,&h)==0&&w>width){lines.push_back(line);line=c;}else line=std::move(candidate);
+    }lines.push_back(line);return lines;
+}
+struct PageLine {TexPtr text,outline;};
+static std::vector<PageLine> makePage(TTF_Font* font,TTF_Font* edge,const std::string& text,const FhaTextLayout& cfg){
+    auto lines=wrapPage(font,text,cfg.width);std::vector<PageLine> out;
+    // Show the latest text when an unsupported script produces an overfull page.
+    size_t start=lines.size()>size_t(cfg.maxLines)?lines.size()-size_t(cfg.maxLines):0;
+    for(size_t i=start;i<lines.size();++i){PageLine l;if(!lines[i].empty()){
+        l.text=label(font,lines[i].c_str());if(edge){SDL_Color dark{0,0,0,255};auto surf=TTF_RenderUTF8_Blended(edge,lines[i].c_str(),dark);if(surf)l.outline=g_gfx.fromSurface(surf);}}
+        out.push_back(std::move(l));}return out;
+}
 static bool scenePlayer(const FhaProbeResult& r,FhaRuntime& runtime,const std::string& dir,ScenePosition pos,PreviewSound& sound,bool& completed,bool graph=false,const std::function<bool(size_t)>& checkpoint={}){
     completed=false;FhaScene scene;std::string error;if(!fhaLoadScene(runtime,pos.path,scene,error)){msg(error,SDL_MESSAGEBOX_ERROR);return false;}pos.frame=std::min(pos.frame,scene.frames.size()-1);
     std::ofstream log(dir+"/fha-probe.txt",std::ios::app);log<<"\n剧情演出测试："<<pos.path<<"；文本="<<scene.frames.size()<<"；中文="<<scene.matched<<"；日文回退="<<scene.fallback<<"；指令="<<scene.commands<<"；返回标记="<<(scene.ended?"存在":"无")<<'\n';for(auto& kv:scene.unsupported)log<<"未模拟指令 "<<kv.first<<"："<<kv.second<<'\n';log.flush();
-    auto font=openFont(r.uiFont,44);if(!font)font=openFont(r.readerFont,44);auto ui=openFont(r.uiFont,36);
+    const auto& cfg=r.textLayout;auto font=openFont(r.uiFont,cfg.valid&&r.originalTextEnabled?cfg.size:44);
+    bool originalText=cfg.valid&&r.originalTextEnabled&&bool(font);if(!font)font=openFont(r.readerFont,44);
+    auto edge=openFont(r.uiFont,originalText?cfg.size:44);if(edge)TTF_SetFontOutline(edge.get(),2);
+    auto ui=openFont(r.uiFont,36);std::vector<PageLine> pageLines;
     auto back=label(ui.get(),"返回"),prev=label(ui.get(),"上一段"),next=label(ui.get(),"下一段");
     SceneAudio audio(runtime,sound.opened,log);std::map<std::string,TexPtr> images;
     auto getImage=[&](const std::string& name)->TexPtr{if(name.empty()||name=="black"||name=="white")return {};auto it=images.find(name);if(it!=images.end())return it->second;std::vector<uint8_t> data;std::string e;TexPtr t;if(fhaLoadAsset(runtime,name,false,data,e))t=texture(data);else log<<"图像："<<e<<'\n';if(images.size()>=20)images.clear();images[name]=t;return t;};
     bool quit=false,done=false;size_t last=size_t(-1);TexPtr text,heading,bg;std::vector<TexPtr> layers;Uint32 started=0;
-    while(!done&&!quit){const auto& f=scene.frames[pos.frame];if(last!=pos.frame){last=pos.frame;if(checkpoint?!checkpoint(pos.frame):!saveScenePosition(dir,pos,graph)){msg("无法保存当前剧情进度，已暂停。",SDL_MESSAGEBOX_ERROR);return false;}text={};if(font){SDL_Color white{242,242,246,255};auto surf=TTF_RenderUTF8_Blended_Wrapped(font.get(),f.text.c_str(),white,1680);if(surf)text=g_gfx.fromSurface(surf);}heading=label(ui.get(),(std::to_string(pos.frame+1)+" / "+std::to_string(scene.frames.size())).c_str());bg=getImage(f.background);layers.clear();for(auto& l:f.layers)layers.push_back(getImage(l.asset));audio.update(f);started=SDL_GetTicks();log.flush();}
-        if(!text){SDL_MessageBoxButtonData b[]={{0,1,"上一段"},{SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT,2,"下一段"},{SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT,0,"返回"}};int v=dialog("剧情演出测试",f.text,SDL_MESSAGEBOX_INFORMATION,b,3);if(v==1){if(pos.frame)--pos.frame;}else if(v==2){if(pos.frame+1<scene.frames.size())++pos.frame;else{completed=true;done=true;}}else done=true;continue;}
+    while(!done&&!quit){const auto& f=scene.frames[pos.frame];if(last!=pos.frame){last=pos.frame;if(checkpoint?!checkpoint(pos.frame):!saveScenePosition(dir,pos,graph)){msg("无法保存当前剧情进度，已暂停。",SDL_MESSAGEBOX_ERROR);return false;}text={};pageLines.clear();if(originalText){pageLines=makePage(font.get(),edge.get(),fhaPageText(scene,pos.frame),cfg);}if(font&&!originalText){SDL_Color white{242,242,246,255};auto surf=TTF_RenderUTF8_Blended_Wrapped(font.get(),f.text.c_str(),white,1680);if(surf)text=g_gfx.fromSurface(surf);}heading=label(ui.get(),(std::to_string(pos.frame+1)+" / "+std::to_string(scene.frames.size())).c_str());bg=getImage(f.background);layers.clear();for(auto& l:f.layers)layers.push_back(getImage(l.asset));audio.update(f);started=SDL_GetTicks();log.flush();}
+        if((!originalText&&!text)||(originalText&&std::none_of(pageLines.begin(),pageLines.end(),[](const PageLine& l){return bool(l.text);} ))){SDL_MessageBoxButtonData b[]={{0,1,"上一段"},{SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT,2,"下一段"},{SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT,0,"返回"}};int v=dialog("剧情演出测试",f.text,SDL_MESSAGEBOX_INFORMATION,b,3);if(v==1){if(pos.frame)--pos.frame;}else if(v==2){if(pos.frame+1<scene.frames.size())++pos.frame;else{completed=true;done=true;}}else done=true;continue;}
         g_gfx.beginFrame();float c=f.background=="white"?1.f:0.f;g_gfx.clear(c,c,c,1);if(bg)fit(*bg,0,0,Gfx::W,Gfx::H);
         for(size_t i=0;i<layers.size();++i){auto& l=f.layers[i];if(l.asset=="white"||l.asset=="black"){float v=l.asset=="white"?1.f:0.f;g_gfx.fillRectF(0,0,Gfx::W,Gfx::H,{v,v,v,l.alpha});continue;}if(!layers[i])continue;auto& t=*layers[i];float sc=std::min(1.f,std::min(float(Gfx::W)/t.w,float(Gfx::H)/t.h));float w=t.w*sc,h=t.h*sc;float x=l.explicitXY?l.x:(l.position=="l"?Gfx::W*.25f-w/2:l.position=="r"?Gfx::W*.75f-w/2:(Gfx::W-w)/2),y=l.explicitXY?l.y:Gfx::H-h;g_gfx.draw(t,x,y,w,h,l.alpha);}
         auto elapsed=SDL_GetTicks()-started;int fade=std::clamp(f.transitionMs,0,350);if(fade&&elapsed<Uint32(fade))g_gfx.fillRectF(0,0,Gfx::W,Gfx::H,{0,0,0,1.f-float(elapsed)/fade});
-        g_gfx.fillRectF(30,25,250,85,{0,0,0,.65f});if(back)fit(*back,45,30,220,70);g_gfx.fillRectF(710,25,500,85,{0,0,0,.65f});if(heading)fit(*heading,730,30,460,70);
-        g_gfx.fillRectF(60,680,1800,350,{.03f,.04f,.08f,.86f});fit(*text,120,705,1680,235);if(prev)fit(*prev,140,950,250,60);if(next)fit(*next,1530,950,250,60);g_gfx.present();
-        float x=0,y=0;if(nextTap(x,y,quit)){if(x<0||y<120){done=true;}else if(y>940&&x<960){if(pos.frame)--pos.frame;}else if(elapsed>=Uint32(std::min(700,f.waitMs))){if(pos.frame+1<scene.frames.size())++pos.frame;else{completed=true;done=true;}}}pump();
+        if(originalText){
+            // Resource-defined full-screen text area; keep a small, clearly separate
+            // navigation control outside the text area. No original GUTL button claim.
+            SDL_Rect clip{cfg.left,cfg.top,cfg.width,cfg.maxLines*cfg.lineHeight};g_gfx.clip(&clip);
+            for(size_t i=0;i<pageLines.size();++i){auto& l=pageLines[i];float y=cfg.top+float(i*cfg.lineHeight);if(l.outline)g_gfx.draw(*l.outline,cfg.left-2,y-2,l.outline->w,l.outline->h);if(l.text)g_gfx.draw(*l.text,cfg.left,y,l.text->w,l.text->h);}
+            g_gfx.clip(nullptr);g_gfx.fillRectF(1690,20,210,65,{0,0,0,.50f});if(back)fit(*back,1700,23,190,58);
+        }else{
+            g_gfx.fillRectF(30,25,250,85,{0,0,0,.65f});if(back)fit(*back,45,30,220,70);g_gfx.fillRectF(710,25,500,85,{0,0,0,.65f});if(heading)fit(*heading,730,30,460,70);
+            g_gfx.fillRectF(60,680,1800,350,{.03f,.04f,.08f,.86f});fit(*text,120,705,1680,235);if(prev)fit(*prev,140,950,250,60);if(next)fit(*next,1530,950,250,60);
+        }g_gfx.present();
+        float x=0,y=0;if(nextTap(x,y,quit)){if(x<0||(originalText?(x>=1690&&y>=0&&y<=85):y<120)){done=true;}else if(y>940&&x<(originalText?300:960)){if(pos.frame)--pos.frame;}else if(elapsed>=Uint32(std::min(700,f.waitMs))){if(pos.frame+1<scene.frames.size())++pos.frame;else{completed=true;done=true;}}}pump();
     }return quit;
 }
 // Sandbox day/location selector. It reads real scene files but does not claim
@@ -256,31 +286,46 @@ static void quizGame(FhaRuntime& runtime){std::string e;auto q=fhaLoadQuiz(runti
 static void cardPractice(){std::vector<int> deck(48);for(int i=0;i<48;++i)deck[i]=i/4+1;std::mt19937 rng(std::random_device{}());std::shuffle(deck.begin(),deck.end(),rng);std::vector<int> hand,cpu,table;auto draw=[&](){int c=deck.back();deck.pop_back();return c;};for(int i=0;i<8;++i){hand.push_back(draw());cpu.push_back(draw());table.push_back(draw());}int a=0,b=0;auto play=[&](int c,int& score){auto it=std::find(table.begin(),table.end(),c);if(it==table.end())table.push_back(c);else{table.erase(it);score+=2;}};for(int round=0;round<8;++round){std::string detail="按月份配对捕获，每对2张。不是原版花札规则，无牌型、技能或剧情奖励。\n场牌：";for(int c:table)detail+=std::to_string(c)+"月 ";detail+="\n你："+std::to_string(a)+" 张　电脑："+std::to_string(b)+" 张";std::vector<std::string> labels;for(int c:hand)labels.push_back(std::to_string(c)+"月");int i=choosePaged("花札配对练习 · 第"+std::to_string(round+1)+"轮",detail,labels);if(i<0)return;play(hand[i],a);hand.erase(hand.begin()+i);if(!deck.empty())play(draw(),a);auto ci=std::find_if(cpu.begin(),cpu.end(),[&](int c){return std::find(table.begin(),table.end(),c)!=table.end();});if(ci==cpu.end())ci=cpu.begin();play(*ci,b);cpu.erase(ci);if(!deck.empty())play(draw(),b);}msg("配对练习结束：你 "+std::to_string(a)+" 张，电脑 "+std::to_string(b)+" 张。"+(a==b?"平局。":a>b?"你赢了。":"电脑获胜。"));}
 static void miniMenu(FhaRuntime& runtime){SDL_MessageBoxButtonData b[]={{0,1,"伊莉雅城问答"},{0,2,"花札配对练习"},{SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT,0,"返回"}};while(true){int v=dialog("小游戏测试","问答读取原版题库；花札仅为独立配对练习，原版对战、技能和剧情接口未实现。",SDL_MESSAGEBOX_INFORMATION,b,3);if(v==1)quizGame(runtime);else if(v==2)cardPractice();else return;}}
 
-static bool titlePreview(const FhaProbeResult& r,const std::string& dir) {
+static bool titlePreview(FhaProbeResult& r,const std::string& dir) {
     std::vector<TexPtr> backgrounds;
     for(const auto& b:r.titleBackgrounds)if(auto t=texture(b))backgrounds.push_back(std::move(t));
     auto logo=texture(r.titleLogo);std::vector<TexPtr> buttons;for(auto& b:r.titleButtons)buttons.push_back(texture(b));
     PreviewSound sound(r);std::ofstream log(dir+"/fha-probe.txt",std::ios::app);
     log<<"\niOS 图像解码：背景 "<<backgrounds.size()<<"/3；Logo "<<(logo?"成功":"失败或缺失")<<"；按钮 "<<std::count_if(buttons.begin(),buttons.end(),[](const TexPtr& p){return bool(p);})<<"/3；菜单音效 "<<(sound.click?"解码成功":"失败或缺失")<<'\n';log.close();
     if(backgrounds.empty()){reportDialog(dir,"没有可显示的标题背景。请导出报告。",SDL_MESSAGEBOX_ERROR);return false;}
+    std::string runtimeLog,uiLog;auto runtime=fhaOpenRuntime(dir,runtimeLog);
+    if(runtime)fhaLoadUi(*runtime,r,uiLog);
+    {std::ofstream f(dir+"/fha-probe.txt",std::ios::app);f<<"\n"<<runtimeLog<<uiLog;}
     bool fontInit=TTF_Init()==0;auto ui=openFont(r.uiFont,46);std::vector<TexPtr> captions;
     for(const char* t:{"新游戏","继续游戏","设置"})captions.push_back(label(ui.get(),t));
-    std::string runtimeLog;auto runtime=fhaOpenRuntime(dir,runtimeLog);{std::ofstream f(dir+"/fha-probe.txt",std::ios::app);f<<"\n"<<runtimeLog;}
     size_t current=0;bool quit=false,done=false;bool firstPresent=true;
-    msg("综合流程测试：新游戏从开头剧本进入真实 FCF 节点连接，继续读取独立流程存档。设置可进入四日地点、流程图和小游戏测试。原版条件为兼容规则试算。");
+    FhaTitleLayout title;std::vector<TexPtr> titleTextures;int titleSaved=-1;bool useOriginal=false,forcePreview=false;
+    auto refreshTitle=[&](){FlowPosition savedPos;int saved=readFlow(dir,savedPos)?1:0;if(saved==titleSaved)return;titleSaved=saved;titleTextures.clear();useOriginal=false;if(!runtime)return;
+        title=fhaTitleLayout(*runtime,saved!=0);std::ofstream report(dir+"/fha-probe.txt",std::ios::app);report<<"\n原版静态标题："<<(title.valid?"布局读取成功":title.error)<<"；存档状态="<<saved<<'\n';if(!title.valid)return;
+        for(auto& item:title.items){std::vector<uint8_t> data;TexPtr tex;if(fhaTitleTexture(*runtime,item.asset,data))tex=texture(data);report<<item.name<<" "<<item.asset<<" "<<item.draw.x<<","<<item.draw.y<<","<<item.draw.w<<","<<item.draw.h<<"；动作="<<item.action<<"；图片="<<(tex?"成功":"失败")<<'\n';titleTextures.push_back(tex);}
+        useOriginal=std::all_of(titleTextures.begin(),titleTextures.end(),[](const TexPtr& p){return bool(p);});report<<"原版静态标题输出="<<useOriginal<<"（失败则回退旧版）\n";
+    };
+    auto screenRect=[&](FhaGutRect r){float sx=float(Gfx::W)/title.viewport.w,sy=float(Gfx::H)/title.viewport.h;return FhaGutRect{(r.x-title.viewport.x)*sx,(r.y-title.viewport.y)*sy,r.w*sx,r.h*sy};};
+    msg("综合流程测试：新游戏从开头剧本进入真实 FCF 节点连接，继续读取独立流程存档。设置可进入四日地点、流程图和小游戏测试。原版条件为兼容规则试算。"+std::string(r.textLayout.valid?"\n已读取官方文字配置。剧情中点击画面推进，左下角上一段，右上角返回；设置中可切换旧版文字模式。":"\n未启用官方文字配置，已保留旧版阅读器。"));
+    refreshTitle();
     while(!done&&!quit){
-        g_gfx.beginFrame();g_gfx.clear(0,0,0,1);fit(*backgrounds[current],0,0,Gfx::W,Gfx::H);if(logo)fit(*logo,90,60,850,530);
-        for(size_t i=0;i<buttons.size();++i){float y=380+135*i;g_gfx.fillRectF(1250,y,520,108,{0,0,0,.35f});if(buttons[i])fit(*buttons[i],1250,y,300,108);if(captions[i])fit(*captions[i],1550,y+10,205,88);}
+        bool original=useOriginal&&!forcePreview;
+        g_gfx.beginFrame();g_gfx.clear(0,0,0,1);
+        if(original){for(size_t i=0;i<title.items.size();++i){auto rect=screenRect(title.items[i].draw);g_gfx.draw(*titleTextures[i],rect.x,rect.y,rect.w,rect.h);}}
+        else {fit(*backgrounds[current],0,0,Gfx::W,Gfx::H);if(logo)fit(*logo,90,60,850,530);
+        for(size_t i=0;i<buttons.size();++i){float y=380+135*i;g_gfx.fillRectF(1250,y,520,108,{0,0,0,.35f});if(buttons[i])fit(*buttons[i],1250,y,300,108);if(captions[i])fit(*captions[i],1550,y+10,205,88);}}
         g_gfx.present(firstPresent);
         if(firstPresent){std::ofstream f(dir+"/fha-probe.txt",std::ios::app);f<<"\n标题画面输出："<<g_gfx.displayReport()<<'\n';firstPresent=false;}
         float x=0,y=0;
         if(nextTap(x,y,quit)){
             sound.play();int b=-1;
-            if(x>=1250&&x<=1770&&y>=380&&y<758){int ix=int((y-380)/135);if(ix<3&&y<380+ix*135+108)b=ix==0?1:ix==1?2:3;}
+            if(original){for(auto& item:title.items){if(item.action.empty()||!screenRect(item.hit).hit(x,y))continue;if(item.action=="to_scenario")b=1;else if(item.action=="to_continue")b=2;else if(item.action=="to_config")b=3;else if(item.action=="sel_exit"){SDL_MessageBoxButtonData opts[]={{0,0,"返回资源检测"},{SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT,1,"取消"}};if(dialog("退出","返回资源检测界面？",SDL_MESSAGEBOX_INFORMATION,opts,2)==0)b=0;else b=9;}break;}if(b==9){pump();continue;}if(b<0&&x>=0&&y>=0){pump();continue;}}
+            else if(x>=1250&&x<=1770&&y>=380&&y<758){int ix=int((y-380)/135);if(ix<3&&y<380+ix*135+108)b=ix==0?1:ix==1?2:3;}
             if(b<0){SDL_MessageBoxButtonData opts[]={{0,1,"新游戏（剧情演出测试）"},{0,2,"继续游戏"},{0,3,"设置、流程及小游戏测试"},{0,4,"一键导出报告"},{SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT,0,"返回检测结果"}};b=dialog("FHA 综合预览","请选择操作（尚不是原版游戏）",SDL_MESSAGEBOX_INFORMATION,opts,5);}
             if(b==1||b==2){if(runtime){FlowPosition pos;if(b==2&&!readFlow(dir,pos)){msg("没有可用的主线存档，请选择新游戏。");}else if(b==1&&access((dir+"/fha-flow-v1.save").c_str(),F_OK)==0){SDL_MessageBoxButtonData confirm[]={{0,1,"开始新游戏"},{SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT,0,"取消"}};if(dialog("新游戏","将覆盖独立主线测试存档。",SDL_MESSAGEBOX_WARNING,confirm,2)==1)quit=graphPlayer(r,*runtime,dir,sound,pos,false);}else quit=graphPlayer(r,*runtime,dir,sound,pos,b==2);}else quit=openingReader(r,dir,b==1?0:savedPage(dir,r.openingPages.size()),sound);}
-            else if(b==3){SDL_MessageBoxButtonData opts[]={{0,1,"切换标题背景"},{0,2,"四日地点自由测试"},{0,3,"试听菜单音效"},{0,4,"原版 FCF 流程图测试"},{0,5,"小游戏测试"},{0,6,"全量剧情指令检查"},{0,7,"继续独立流程测试"},{SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT,0,"返回"}};int v=dialog("设置及综合测试","流程图使用真实节点连接，事件条件为兼容试算。小游戏为独立测试。",SDL_MESSAGEBOX_INFORMATION,opts,8);if(v==1)current=(current+1)%backgrounds.size();else if(v==2)quit=runtime?dayExplorer(r,*runtime,dir,sound):mapPreview(r);else if(v==3){if(sound.click)sound.play();else msg("菜单音效暂不可用。");}else if(v==4&&runtime)quit=chooseFlow(r,*runtime,dir,sound);else if(v==5&&runtime)miniMenu(*runtime);else if(v==6&&runtime){auto audit=fhaAuditScripts(*runtime);std::ofstream f(dir+"/fha-probe.txt",std::ios::app);f<<audit;f.close();reportDialog(dir,"全量剧情指令检查完成，结果已加入中文报告。",SDL_MESSAGEBOX_INFORMATION);}else if(v==7&&runtime){FlowPosition test;if(readFlow(dir,test,true))quit=graphPlayer(r,*runtime,dir,sound,test,true,true);else msg("没有独立流程测试存档。");}}
+            else if(b==3){SDL_MessageBoxButtonData opts[]={{0,1,"切换标题背景"},{0,2,"四日地点自由测试"},{0,3,"试听菜单音效"},{0,4,"原版 FCF 流程图测试"},{0,5,"小游戏测试"},{0,6,"全量剧情指令检查"},{0,7,"继续独立流程测试"},{0,8,"切换文字排版"},{0,9,"切换原版静态标题/旧预览"},{0,10,"一键导出报告"},{SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT,0,"返回"}};int v=dialog("设置及综合测试","流程图使用真实节点连接，事件条件为兼容试算。小游戏为独立测试。",SDL_MESSAGEBOX_INFORMATION,opts,11);if(v==9){forcePreview=!forcePreview;}else if(v==10)exportReports(dir);else if(v==1){forcePreview=true;current=(current+1)%backgrounds.size();}else if(v==2)quit=runtime?dayExplorer(r,*runtime,dir,sound):mapPreview(r);else if(v==3){if(sound.click)sound.play();else msg("菜单音效暂不可用。");}else if(v==4&&runtime)quit=chooseFlow(r,*runtime,dir,sound);else if(v==5&&runtime)miniMenu(*runtime);else if(v==6&&runtime){auto audit=fhaAuditScripts(*runtime);std::ofstream f(dir+"/fha-probe.txt",std::ios::app);f<<audit;f.close();reportDialog(dir,"全量剧情指令检查完成，结果已加入中文报告。",SDL_MESSAGEBOX_INFORMATION);}else if(v==8){if(!r.textLayout.valid)msg("原版文字配置未通过校验，请导出报告。 ");else{r.originalTextEnabled=!r.originalTextEnabled;msg(r.originalTextEnabled?"已启用原版配置排版。":"已切换旧版文字框。 ");}}else if(v==7&&runtime){FlowPosition test;if(readFlow(dir,test,true))quit=graphPlayer(r,*runtime,dir,sound,test,true,true);else msg("没有独立流程测试存档。");}}
             else if(b==4)exportReports(dir);else done=true;
+            if(!done&&!quit)refreshTitle();
         }pump();
     }ui.reset();if(fontInit)TTF_Quit();return quit;
 }
@@ -316,15 +361,15 @@ int main(int,char**) {
     if(!tex){reportDialog(dir,"FPD 资源检测通过，但图片解码失败。\n检测报告已保存，可一键导出。",SDL_MESSAGEBOX_ERROR);return 1;}
     g_gfx.beginFrame();g_gfx.clear(0,0,0,1);float sc=std::min(float(Gfx::W)/tex->w,float(Gfx::H)/tex->h);float w=tex->w*sc,h=tex->h*sc;g_gfx.draw(*tex,(Gfx::W-w)/2,(Gfx::H-h)/2,w,h);g_gfx.present(true);
     {std::ofstream f(dir+"/fha-probe.txt",std::ios::app);f<<"\n启动画面输出："<<g_gfx.displayReport()<<'\n';}
-    std::string summary="FHA 综合流程测试 v0.12：\n通过："+std::to_string(r.archives.size())+" 个资源包；跳过："+std::to_string(r.skippedArchives)+" 个；缺失："+std::to_string(r.missingArchives)+" 个。\n";
+    std::string summary="FHA 综合流程测试 v0.14：\n通过："+std::to_string(r.archives.size())+" 个资源包；跳过："+std::to_string(r.skippedArchives)+" 个；缺失："+std::to_string(r.missingArchives)+" 个。\n";
     summary+="官方简体中文 EPK：通过 "+std::to_string(r.chineseTables)+" 个，失败 "+std::to_string(r.failedChineseTables)+" 个；首段中文匹配 "+std::to_string(r.openingChinese)+"/"+std::to_string(r.openingMessages)+" 段。\n";
-    summary+="已生成检测报告。可进入标题、中文剧情演出及四日地图测试。新增 FCF 自动跳转、主线与测试存档分离、全量指令检查；原版事件解锁、花札完整规则和加密音频未实现。";
+    summary+="已生成检测报告。可进入标题、中文剧情演出及四日地图测试。新增原版中文文字配置与布局结构检测；标题仍为素材预览；原版事件解锁、花札完整规则和加密音频未实现。";
     bool quit=false;
     while(!quit) {
         // Redraw the boot warning when returning from the artwork preview.
         g_gfx.beginFrame();g_gfx.clear(0,0,0,1);fit(*tex,0,0,Gfx::W,Gfx::H);g_gfx.present();
         const SDL_MessageBoxButtonData buttons[]={{SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT,4,"进入综合预览"},{0,3,"一键导出报告"},{SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT,0,"关闭"}};
-        int b=dialog("FHA 综合流程测试 v0.12",summary,SDL_MESSAGEBOX_INFORMATION,buttons,3);
+        int b=dialog("FHA 综合流程测试 v0.14",summary,SDL_MESSAGEBOX_INFORMATION,buttons,3);
         if(b==4) quit=titlePreview(r,dir);
         else if(b==3) exportReports(dir);
         else break;

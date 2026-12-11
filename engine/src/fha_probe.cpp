@@ -407,12 +407,12 @@ struct Command {std::string name;std::map<std::string,std::string> a;std::string
 Command parseCommand(const std::string& line){Command c;size_t i=1;while(i<line.size()&&!std::isspace((unsigned char)line[i]))c.name+=line[i++];while(i<line.size()){while(i<line.size()&&std::isspace((unsigned char)line[i]))++i;if(i>=line.size()||line[i]==';')break;size_t b=i;while(i<line.size()&&line[i]!='='&&!std::isspace((unsigned char)line[i]))++i;if(i>=line.size()||line[i]!='='){while(i<line.size()&&!std::isspace((unsigned char)line[i]))++i;continue;}auto key=line.substr(b,i-b);++i;std::string val;if(i<line.size()&&(line[i]=='\"'||line[i]=='\'')){char q=line[i++];while(i<line.size()&&line[i]!=q)val+=line[i++];if(i<line.size())++i;}else{while(i<line.size()&&!std::isspace((unsigned char)line[i]))val+=line[i++];}c.a[key]=val;}return c;}
 void applyLayer(FhaFrame& st,FhaLayer l){auto it=std::find_if(st.layers.begin(),st.layers.end(),[&](const FhaLayer& a){return a.index==l.index;});if(it!=st.layers.end())*it=std::move(l);else if(st.layers.size()<24)st.layers.push_back(std::move(l));std::sort(st.layers.begin(),st.layers.end(),[](const FhaLayer&a,const FhaLayer&b){return a.index<b.index;});}
 void parseScene(const Bytes& bytes,const TextMap& texts,FhaScene& out){
-    std::istringstream in(std::string(bytes.begin(),bytes.end()));std::string line;FhaFrame st;st.background="black";
-    auto emit=[&](std::string text){if(text.empty())return;st.text=std::move(text);out.frames.push_back(st);st.text.clear();st.sounds.clear();st.voice.clear();st.transitionMs=0;st.waitMs=0;};
+    std::istringstream in(std::string(bytes.begin(),bytes.end()));std::string line;FhaFrame st;st.background="black";size_t pageStart=0;unsigned lineBreaks=0;
+    auto emit=[&](std::string text){if(text.empty())return;st.text=std::move(text);st.pageStart=pageStart;st.lineBreaks=lineBreaks;lineBreaks=0;out.frames.push_back(st);st.text.clear();st.sounds.clear();st.voice.clear();st.transitionMs=0;st.waitMs=0;};
     auto transition=[&](const Command& c){st.transitionMs=std::clamp(c.num("time"),0,2500);};
     auto fg=[&](const Command& c,const std::string& asset,int index){FhaLayer l;l.asset=asset;l.position=c.get("pos");l.index=index;l.alpha=std::clamp(c.num("opacity",255),0,255)/255.f;l.explicitXY=c.a.count("left")||c.a.count("top");l.x=c.num("left");l.y=c.num("top");if(!l.asset.empty())applyLayer(st,std::move(l));};
     while(std::getline(in,line)){
-        if(line.compare(0,3,"\xef\xbb\xbf")==0)line.erase(0,3);line=trimSpace(line);if(line.empty()||line[0]==';'||line[0]=='*')continue;
+        if(line.compare(0,3,"\xef\xbb\xbf")==0)line.erase(0,3);line=trimSpace(line);if(line.rfind("*page",0)==0){pageStart=out.frames.size();lineBreaks=0;continue;}if(line.empty()||line[0]==';'||line[0]=='*')continue;
         if(line.rfind("$$$message_",0)==0){auto end=line.find("$$$",3);if(end==std::string::npos)continue;auto it=texts.find(line.substr(3,end-3));std::string t;if(it!=texts.end())t=cleanText(it->second);if(!t.empty())++out.matched;else{auto pos=line.find(";;");if(pos==std::string::npos)continue;t=cleanText(line.substr(pos+2));if(t.empty())continue;++out.fallback;}emit(std::move(t));continue;}
         if(line[0]!='@')continue;auto c=parseCommand(line);auto n=c.name,s=c.get("storage");++out.commands;
         if(n=="fadein"){if(!s.empty())st.background=s;st.layers.clear();transition(c);}
@@ -446,7 +446,9 @@ void parseScene(const Bytes& bytes,const TextMap& texts,FhaScene& out){
         else if(n=="wait")st.waitMs=std::min(2000,st.waitMs+std::clamp(c.num("time"),0,2000));
         else if(n=="transex")transition(c);
         else if(n=="return"){out.ended=true;break;}
-        else if(n=="r"||n=="pg"||n=="p"||n=="setmenumode"){} // message-boundary reader; not original page formatting
+        else if(n=="pg"||n=="pgnl"||n=="pgtg"){pageStart=out.frames.size();lineBreaks=0;}
+        else if(n=="r"||n=="lr"||n=="br")lineBreaks=std::min(12u,lineBreaks+1);
+        else if(n=="p"||n=="setmenumode"){}
         else ++out.unsupported[n];
     }
 }
@@ -465,6 +467,47 @@ std::shared_ptr<FhaRuntime> fhaOpenRuntime(const std::string& dir,std::string& d
     size_t good=0,bad=0;for(auto& kv:r->files)if(kv.first.rfind("root/data/locale/ck/epk/",0)==0&&ends(kv.first,".epk")){try{auto d=loadEntry(kv.second,r->key);require(decodeEpk(kv.first,d,r->key),"EPK 无效");collectEpkText(d,r->texts);++good;}catch(...){++bad;}}
     log<<"运行索引：普通文件 "<<r->files.size()<<"，内部素材 "<<r->assets.size()<<"，中文文本表 "<<good<<"，失败 "<<bad<<'\n';diagnostics=log.str();return r;
 }
+
+std::string fhaPageText(const FhaScene& scene,size_t frame){
+    if(frame>=scene.frames.size())return {};
+    size_t first=std::min(frame,scene.frames[frame].pageStart);
+    // Limit malformed unbroken pages without modifying saved message indices.
+    first=std::max(first,frame>128?frame-128:0);
+    std::string text;
+    for(size_t i=first;i<=frame;++i){const auto& f=scene.frames[i];if(i!=first)text.append(f.lineBreaks,'\n');text+=f.text;}
+    return text;
+}
+FhaTitleLayout fhaTitleLayout(FhaRuntime& r,bool saved){
+    const std::string pre="root/data/fuzz/release/root/resident/gui/";
+    auto read=[&](const std::string& path,FhaGutTree& g){try{auto it=r.files.find(pre+path);return it!=r.files.end()&&g.parse(loadEntry(it->second,r.key));}catch(...){return false;}};
+    FhaGutTree g;if(!read("layers/title_h.gutb",g)){FhaTitleLayout t;t.error="标题布局读取失败";return t;}
+    return fhaBuildTitle(g.root,saved,[&](const std::string& file,FhaGutTree& c){return file.find('/')==std::string::npos&&file.find('\\')==std::string::npos&&ends(file,".gut")&&read("components/"+file+"b",c);});
+}
+bool fhaTitleTexture(FhaRuntime& r,const std::string& path,Bytes& out){
+    out.clear();if(!ends(path,".png")||path.find("..")!=std::string::npos)return false;
+    auto stem=path.substr(0,path.size()-4);if(stem=="02_title/mainlogo")stem+="_ck";
+    for(auto suffix:{"@2x.webp",".webp","@4x.webp",".png"}){auto it=r.files.find("root/data/fuzz/release/root/resident/gui/textures/"+stem+suffix);if(it==r.files.end())continue;try{auto d=loadEntry(it->second,r.key);if(d.size()>=8&&(!memcmp(d.data(),"\x89PNG\r\n\x1a\n",8)||(d.size()>=12&&!memcmp(d.data(),"RIFF",4)&&!memcmp(d.data()+8,"WEBP",4)))){out=std::move(d);return true;}}catch(...){} }
+    return false;
+}
+void fhaLoadUi(FhaRuntime& r,FhaProbeResult& result,std::string& diagnostics){
+    std::ostringstream log;size_t total=0,header=0,sections=0,failed=0;
+    log<<"\nv0.14 原版 UI 树解析（静态标题，非完整控件解释器）\n";size_t trees=0,records=0;
+    for(const auto& kv:r.files){if(!ends(kv.first,".gutb"))continue;++total;try{
+        auto d=loadEntry(kv.second,r.key);auto g=fhaGutInfo(d);header+=g.header;sections+=g.sections;FhaGutTree tree;if(tree.parse(d)){++trees;records+=tree.records;}
+        if(kv.first.find("title")!=std::string::npos){log<<kv.first<<"："<<g.kind<<"；头校验="<<g.header<<"；索引/数值/字符串区="<<g.index<<"/"<<g.values<<"/"<<g.pool<<"；索引字数="<<g.words<<"；字符串候选="<<g.strings<<'\n';
+            for(auto& m:g.markers)log<<"  已知标识 "<<m.first<<" @"<<m.second<<'\n';}
+    }catch(const std::exception& e){++failed;log<<"布局读取失败："<<kv.first<<"："<<e.what()<<'\n';}}
+    log<<"布局总数="<<total<<"；头部校验="<<header<<"；GUTL 分区校验="<<sections<<"；读取异常="<<failed<<"；完整节点树="<<trees<<"；节点记录="<<records<<"；动画未接入。\n";
+    try{const std::string path="root/data/fuzz/release/root/resident/KAGTextConfig.json";
+        auto it=r.files.find(path);require(it!=r.files.end(),"未找到 KAGTextConfig.json");auto d=loadEntry(it->second,r.key);require(d.size()<=1024*1024,"文字配置过大");
+        bool ok=false;auto j=Json::parse(std::string(d.begin(),d.end()),&ok);require(ok,"文字配置 JSON 无效");auto t=fhaTextLayout(j);require(t.valid,"未识别官方中文配置字段或几何范围");
+        auto font=r.files.find("root/data/fuzz/release/root/resident/gui/font/"+t.font);require(font!=r.files.end(),"未找到配置指定的字体");auto b=loadEntry(font->second,r.key);require(!b.empty(),"字体为空");
+        result.uiFont=std::move(b);result.textLayout=t;
+        log<<"官方中文文字配置："<<t.font<<"；字号="<<t.size<<"；行高="<<t.lineHeight<<"；左="<<t.left<<"；上="<<t.top<<"；宽="<<t.width<<"；最大行="<<t.maxLines<<'\n';
+    }catch(const std::exception& e){result.textLayout={};log<<"原版文字配置未启用，保留旧版阅读器："<<e.what()<<'\n';}
+    diagnostics=log.str();
+}
+
 std::vector<std::string> fhaScenes(const FhaRuntime& r,int day,int location){
     static const char* places[]={"衛宮邸","学校","街編","柳洞寺"};std::vector<std::string> out;if(day<1||day>4||location<0||location>3)return out;std::string prefix="root/data/kag/"+std::string(places[location])+"・"+std::to_string(day)+"日目-";
     for(auto& kv:r.files)if(kv.first.rfind(prefix,0)==0&&ends(kv.first,".ks"))out.push_back(kv.first);return out;

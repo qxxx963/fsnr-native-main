@@ -5,6 +5,8 @@
 #include <vector>
 #include <memory>
 #include <map>
+#include "fha_ui.h"
+#include "fha_gutb.h"
 // FHA resource bootstrap diagnostic. Does not execute Windows code.
 struct FhaArchiveInfo {
     std::string path;
@@ -25,6 +27,8 @@ struct FhaProbeResult {
     size_t openingMessages = 0, openingCommands = 0, layoutStrings = 0;
     size_t chineseTables = 0, failedChineseTables = 0, chineseRows = 0;
     size_t openingChinese = 0, openingFallback = 0;
+    FhaTextLayout textLayout;
+    bool originalTextEnabled=true;
     std::string report;
     std::string inventory;
 };
@@ -39,6 +43,7 @@ struct FhaFrame {
     std::string text, background, bgm, ambient, voice;
     std::vector<FhaLayer> layers;
     std::vector<FhaCue> sounds;
+    size_t pageStart=0; unsigned lineBreaks=0;
     int transitionMs=0, waitMs=0, bgmVolume=100, ambientVolume=100; bool bgmLoop=true; bool night=false;
 };
 struct FhaScene {
@@ -49,6 +54,10 @@ struct FhaScene {
 };
 struct FhaRuntime;
 std::shared_ptr<FhaRuntime> fhaOpenRuntime(const std::string& dir,std::string& diagnostics);
+FhaTitleLayout fhaTitleLayout(FhaRuntime& r,bool saved);
+bool fhaTitleTexture(FhaRuntime& r,const std::string& path,std::vector<uint8_t>& out);
+void fhaLoadUi(FhaRuntime& r,FhaProbeResult& result,std::string& diagnostics);
+std::string fhaPageText(const FhaScene& scene,size_t frame);
 std::vector<std::string> fhaScenes(const FhaRuntime& r,int day,int location);
 bool fhaLoadScene(FhaRuntime& r,const std::string& path,FhaScene& scene,std::string& error);
 bool fhaLoadAsset(FhaRuntime& r,const std::string& name,bool audio,std::vector<uint8_t>& out,std::string& error);
