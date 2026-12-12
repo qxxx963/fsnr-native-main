@@ -1,8 +1,20 @@
 #include "vfs.h"
+#include "keys.h"
 #include <cstdlib>
 #include <cstring>
 #include <SDL.h>
 Vfs g_vfs;
+
+// FHA's iOS bootstrap derives the FPD XOR table from the user's local PC EXE.
+// Mount the same archives through the existing VFS so the PC GUT runtime can
+// consume original GUTB layouts, textures and fonts without a second parser.
+bool fsnrMountFhaVfs(const std::string& gameDir,const uint8_t* fpdKey) {
+    if (!fpdKey) return false;
+    memcpy(g_keys.fpd, fpdKey, sizeof(g_keys.fpd));
+    g_keys.loaded = true;
+    (void)g_vfs.mount(gameDir);
+    return g_vfs.exists("root/data/fuzz/release/root/resident/gui/layers/title_h.gutb");
+}
 
 #ifdef __vita__
 #include <psp2/io/fcntl.h>

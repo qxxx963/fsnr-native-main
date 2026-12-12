@@ -73,6 +73,7 @@ struct FhaScene {
 };
 struct FhaRuntime;
 std::shared_ptr<FhaRuntime> fhaOpenRuntime(const std::string& dir,std::string& diagnostics);
+bool fhaCopyFpdKey(FhaRuntime& runtime,uint8_t* out,size_t capacity);
 FhaTitleLayout fhaTitleLayout(FhaRuntime& r,bool saved);
 bool fhaTitleTexture(FhaRuntime& r,const std::string& path,std::vector<uint8_t>& out);
 void fhaLoadUi(FhaRuntime& r,FhaProbeResult& result,std::string& diagnostics);

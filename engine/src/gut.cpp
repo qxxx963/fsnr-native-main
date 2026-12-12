@@ -1,5 +1,7 @@
 #include "epk.h"
 #include "gut.h"
+#include "fha_gutb.h"
+#include "fha_gutb_xml.h"
 #include "vfs.h"
 #include "text.h"
 #include <algorithm>
@@ -75,6 +77,23 @@ static std::unique_ptr<X> parseXml(const std::string& s) {
     return root;
 }
 
+static std::unique_ptr<X> fromGutXml(const FhaGutXmlNode& src) {
+    auto x = std::make_unique<X>();
+    x->tag = src.tag; x->text = src.text; x->attr = src.attr;
+    for (const auto& k : src.kids) x->kids.push_back(fromGutXml(*k));
+    return x;
+}
+static std::unique_ptr<X> parseGutb(const Bytes& b) {
+    FhaGutTree tree;
+    if (!tree.parse(b)) { LOGE("gut: invalid GUTB: %s", tree.error.c_str()); return {}; }
+    auto converted = fhaGutbToXml(tree);
+    return converted ? fromGutXml(*converted) : std::unique_ptr<X>{};
+}
+static std::unique_ptr<X> parseDocument(const Bytes& b) {
+    if (b.size() >= 4 && (!memcmp(b.data(), "GUTL", 4) || !memcmp(b.data(), "GUTC", 4))) return parseGutb(b);
+    return parseXml(std::string(b.begin(), b.end()));
+}
+
 // ------------------------------------------------------------------ model
 static int interpOf(const std::string& s) {
     if (s == "Linear") return 1; if (s == "SlowInFastOut") return 2; if (s == "FastInSlowOut") return 3; if (s == "SlowInSlowOut") return 4;
@@ -140,6 +159,7 @@ static NodeP readNode(const X* x, Node* parent) {
     n->flipH = x->b("FlipH", false); n->flipV = x->b("FlipV", false);
     n->hit = x->b("IsHitInput", false);
     n->fit = x->b("IsFit", false);
+    n->toggle = x->b("IsUseToggle", false);
     n->image = x->get("ImageAssetLabel");
     n->mul = colorOf(x->child("MulColor"), Rgba{1, 1, 1, 1});
     n->add = colorOf(x->child("AddColor"), Rgba{0, 0, 0, 0});
@@ -315,7 +335,15 @@ Image* Layout::image(const std::string& label) {
     std::vector<std::string> tries;
     auto add2x = [&](const std::string& q) {
         size_t d = q.rfind('.');
-        if (d != std::string::npos) tries.push_back(q.substr(0, d) + "@2x" + q.substr(d));
+        if (d != std::string::npos) {
+            const std::string stem=q.substr(0,d),ext=q.substr(d);
+            // FHA's resident GUI is indexed by .png names, while the shipped
+            // texture payloads are commonly WebP (including @2x/@4x variants).
+            tries.push_back(stem + "@2x.webp");
+            tries.push_back(stem + ".webp");
+            tries.push_back(stem + "@4x.webp");
+            tries.push_back(stem + "@2x" + ext);
+        }
         tries.push_back(q);
     };
     if (!p.empty()) {
@@ -334,7 +362,7 @@ Image* Layout::image(const std::string& label) {
     for (auto& t : tries) {
         if (!g_vfs.exists(t)) continue;
         im.tex = g_gfx.vfsImage(t);
-        if (im.tex) { im.scale = t.find("@2x") != std::string::npos ? 1.5f : 1.0f; break; }
+        if (im.tex) { im.scale = t.find("@4x") != std::string::npos ? 3.0f : t.find("@2x") != std::string::npos ? 1.5f : 1.0f; break; }
     }
     if (!im.tex && g_vfs.asset(label)) { im.tex = g_gfx.image(label); if (im.tex) im.scale = im.tex->scale; }   // inner-pack asset (scene thumbnails)
     if (!im.tex) LOGE("gut: image '%s' not found", label.c_str());
@@ -365,11 +393,29 @@ static void expandFileRefs(Node& n, int depth) {
     if (depth < 8 && n.kids.empty() && !n.filePath.empty() && (n.xsi.find("ReferenceFile") != std::string::npos || n.type.find("ReferenceFile") != std::string::npos)) {
         static std::map<std::string, std::shared_ptr<X>> cache;
         auto& doc = cache[n.filePath];
-        if (!doc) { Bytes b; if (g_vfs.read(GUI + "components/" + n.filePath, b)) doc = std::shared_ptr<X>(parseXml(std::string(b.begin(), b.end())).release()); else doc = std::make_shared<X>();
-              std::function<void(const X&, int)> scan = [&](const X& x, int d) {
-                  for (auto& k : x.kids) { if (k->tag == "ImageAssetList") { if (auto* ia = k->child("ImageAssets")) readAssets(ia, g_compPaths, g_compChips); } else if (d < 2) scan(*k, d + 1); }
-              };
-              scan(*doc, 0); }
+        if (!doc) {
+            Bytes b;
+            bool loaded = g_vfs.read(GUI + "components/" + n.filePath, b) && !b.empty();
+            if (!loaded) {
+                std::string binaryName = n.filePath;
+                if (binaryName.size() >= 4 && binaryName.compare(binaryName.size()-4,4,".gut") == 0)
+                    binaryName.replace(binaryName.size()-4,4,".gutb");
+                else if (binaryName.size() < 5 || binaryName.compare(binaryName.size()-5,5,".gutb") != 0)
+                    binaryName += ".gutb";
+                loaded = g_vfs.read(GUI + "components/" + binaryName, b);
+            }
+            if (loaded) {
+                auto parsed = parseDocument(b);
+                doc = parsed ? std::shared_ptr<X>(parsed.release()) : std::make_shared<X>();
+            } else doc = std::make_shared<X>();
+            std::function<void(const X&, int)> scan = [&](const X& x, int d) {
+                for (auto& k : x.kids) {
+                    if (k->tag == "ImageAssetList") { if (auto* ia = k->child("ImageAssets")) readAssets(ia, g_compPaths, g_compChips); }
+                    else if (d < 2) scan(*k, d + 1);
+                }
+            };
+            scan(*doc, 0);
+        }
         const X* root = nullptr;
         for (auto& k : doc->kids) if (isNodeTag(k->tag)) root = k.get();
         if (root) {
@@ -382,17 +428,29 @@ static void expandFileRefs(Node& n, int depth) {
             if (n.kColor.empty()) n.kColor = c->kColor;
             if (n.action.empty()) n.action = c->action;
             n.xsi = c->xsi.empty() ? n.xsi : c->xsi;
-        } else LOGE("gut: component %s missing", n.filePath.c_str());
+        } else LOGE("gut: component %s missing or invalid", n.filePath.c_str());
     }
     for (auto& t : n.templates) expandFileRefs(*t, depth + 1);
     for (auto& k : n.kids) expandFileRefs(*k, depth + 1);
 }
 
 bool Layout::load(const std::string& file) {
+    widgets.clear(); assetPaths.clear(); images.clear();
     Bytes b;
-    if (!g_vfs.read(GUI + "layers_cm/" + file, b) && !g_vfs.read(GUI + "layers/" + file, b)
-        && !g_vfs.read(GUI + "layers_xs/" + file, b)) { LOGE("gut: %s missing", file.c_str()); return false; }
-    auto doc = parseXml(std::string(b.begin(), b.end()));
+    const std::string dirs[] = {"layers_cm/", "layers/", "layers_xs/"};
+    bool loaded = false;
+    for (const auto& dir : dirs) {
+        if (g_vfs.read(GUI + dir + file, b) && !b.empty()) { loaded = true; break; }
+        std::string binaryName = file;
+        if (binaryName.size() >= 4 && binaryName.compare(binaryName.size()-4,4,".gut") == 0)
+            binaryName.replace(binaryName.size()-4,4,".gutb");
+        else if (binaryName.size() < 5 || binaryName.compare(binaryName.size()-5,5,".gutb") != 0)
+            binaryName += ".gutb";
+        if (binaryName != file && g_vfs.read(GUI + dir + binaryName, b) && !b.empty()) { loaded = true; break; }
+    }
+    if (!loaded) { LOGE("gut: %s missing", file.c_str()); return false; }
+    auto doc = parseDocument(b);
+    if (!doc) { LOGE("gut: %s parse failed", file.c_str()); return false; }
     const X* app = doc->child("AppDocument");
     if (!app) return false;
     if (auto* ia = app->child("ImageAssets")) {
@@ -660,7 +718,7 @@ bool Layout::mouseUp(float x, float y) {
     float dx = x / 1.5f, dy = y / 1.5f + 120;
     Node* h = hitAll(*this, widgets, dx, dy, &Layout::hitTest);
     Node* p = pressed; pressed = nullptr;
-    if (p && p == h) { if (sfx && !seClick.empty()) sfx(seClick); if (onClick) onClick(*p); return true; }
+    if (p && p == h) { if (p->toggle) setToggle(*p, !p->on); if (sfx && !seClick.empty()) sfx(seClick); if (onClick) onClick(*p); return true; }
     return false;
 }
 

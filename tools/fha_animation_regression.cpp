@@ -42,7 +42,19 @@ assert(f[3].timeline.size()==1&&f[3].timeline[0].keys.size()==3&&f[3].layers.siz
 assert(f[4].timeline.size()==1&&f[4].timeline[0].keys[0].background=="room"&&f[4].timeline[0].keys[1].background=="room2"&&f[4].timeline[0].rule=="RULE_RING_IN2OUT"&&f[4].layers.size()==1);
 assert(f[5].timeline.size()==2&&near(f[5].bgScale,1.5)&&f[5].timeline[1].kind==FhaVisualStep::Shake&&near(f[5].timeline[1].shakeX,15)&&f[5].layers.size()==2);
 assert(f[6].layers.size()==1&&f[6].timeline.empty()&&s.unsupported.at("move:keyframes")==1);
-assert(f[7].timeline.empty()&&f[7].layers.size()==2);assert(f[8].timeline.size()==1&&f[8].timeline[0].ms==30000&&s.unsupported.at("visual:timeline-limit")==1);
-assert(!fhaSampleVisual(f[8].timeline,30000).step);
-std::cout<<"9 synthetic animation frames passed: position, opacity, path, affine, easing, frozen page, rule, zoom, shake, wait, invalid input, cap\n";
+assert(f[7].timeline.empty()&&f[7].layers.size()==2);assert(f[8].timeline.size()==2&&f[8].timeline[0].ms==90000&&f[8].timeline[1].ms==30000);
+assert(!fhaSampleVisual(f[8].timeline,120000).step);
+FhaScene targetScene;fhaParseSceneForTest(R"KS(@bg storage=room
+@ld pos=l storage=actorA01
+$$$message_a$$$ ;; a
+@movefg target=left storage=actorB01 left=120 time=200
+@chgfg target=actorA01 storage=actorA02 time=100
+$$$message_b$$$ ;; b
+)KS",targetScene);
+assert(targetScene.frames.size()==2);
+assert(targetScene.frames[1].layers.size()==1&&targetScene.frames[1].layers[0].asset=="actorA02");
+assert(targetScene.frames[1].timeline.size()==2);
+FhaScene capScene;std::string many;for(int i=0;i<130;++i)many+="@wait time=1\n";many+="$$$message_cap$$$ ;; cap\n";fhaParseSceneForTest(many,capScene);
+assert(capScene.frames.size()==1&&capScene.frames[0].timeline.size()==128&&capScene.unsupported.at("visual:timeline-limit")==2);
+std::cout<<"9 synthetic animation frames + target fallback + 128-step timeline cap passed\n";
 }
